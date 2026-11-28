@@ -2,28 +2,28 @@
 class Mcpdef < Formula
   desc "Fast, self-hostable, single-binary MCP gateway & governance plane"
   homepage "https://github.com/lucheeseng827/mcpdef"
-  version "0.5.0"
+  version "0.6.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
       url "https://github.com/lucheeseng827/mcpdef/releases/download/v#{version}/mcpdef-aarch64-apple-darwin.tar.gz"
-      sha256 "333603ba6b09903e1496bfb7e078c6d31a9f9d38b3bc3e4499fd0dee53baedd0"
+      sha256 "0498e5c5721bf1836504798fb8ca5916db7b5381e566b16a90ccf07074f4cbec"
     end
     on_intel do
       url "https://github.com/lucheeseng827/mcpdef/releases/download/v#{version}/mcpdef-x86_64-apple-darwin.tar.gz"
-      sha256 "40f1e297cc079dd6b85d96a1c13967390a278ba80669564d6ee856bc1a88584e"
+      sha256 "d6b86712e6e208ce83c0d270f8f455626b6d71265bbb8722c1f8bbfc50856630"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/lucheeseng827/mcpdef/releases/download/v#{version}/mcpdef-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "9663b13ed5051e0e5d083c0cac5b5a1ebd476af6646e283b09749595982515cc"
+      sha256 "8f0701777d8e90647dc818a15b1d3f552f714f3ebb09bae265199bf7cdbec15a"
     end
     on_intel do
       url "https://github.com/lucheeseng827/mcpdef/releases/download/v#{version}/mcpdef-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "3ff6850ef2b557559c8ae30e49e303b130b2c119ecf3f05baa5cb24101c3b4ab"
+      sha256 "6e367ab49bd48a29ae38f687e1fcce4f8e41d717a2ab885f00931fca5ba3a130"
     end
   end
 
