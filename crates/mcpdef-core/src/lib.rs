@@ -26,6 +26,26 @@ pub mod method {
     /// gateway, which lists that upstream's tools again, and the gateway sends
     /// it on to a client that can hear it.
     pub const TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
+    pub const PROMPTS_LIST_CHANGED: &str = "notifications/prompts/list_changed";
+    pub const RESOURCES_LIST_CHANGED: &str = "notifications/resources/list_changed";
+    /// Word that a resource the receiver asked to hear of changed: one
+    /// `resources/subscribe` named, or a listen's `resourceSubscriptions`.
+    pub const RESOURCES_UPDATED: &str = "notifications/resources/updated";
+    /// 2026-07-28: a client asking to hear of changes, on a stream the
+    /// request's answer holds open. The request's id names the subscription.
+    pub const SUBSCRIPTIONS_LISTEN: &str = "subscriptions/listen";
+    /// The first message on a listen stream: what of the client's filter the
+    /// server honours.
+    pub const SUBSCRIPTIONS_ACKNOWLEDGED: &str = "notifications/subscriptions/acknowledged";
+    /// A server's word on how far a request has got, under the
+    /// `progressToken` that request's `_meta` gave. It belongs to that request.
+    pub const PROGRESS: &str = "notifications/progress";
+    /// A server's log message. One that comes in a request's own answer stream
+    /// belongs to that request.
+    pub const LOG_MESSAGE: &str = "notifications/message";
+    /// One side giving up on a request it sent, named by its `requestId`. The
+    /// other stops working on it and sends no answer.
+    pub const CANCELLED: &str = "notifications/cancelled";
     pub const RESOURCES_LIST: &str = "resources/list";
     pub const RESOURCES_TEMPLATES_LIST: &str = "resources/templates/list";
     pub const RESOURCES_READ: &str = "resources/read";
@@ -59,7 +79,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// exact `Id` equality — so numeric and string ids never collide. Note JSON-RPC
 /// permits fractional/oversized numeric ids, which this `i64` variant does not
 /// normalize; in practice MCP peers use small integer or string ids.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Id {
     Num(i64),

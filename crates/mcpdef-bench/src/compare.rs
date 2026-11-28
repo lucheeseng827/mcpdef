@@ -138,8 +138,9 @@ pub fn incomparable(baseline: &Report, current: &Report) -> Vec<String> {
         ));
     }
     if baseline.params != current.params {
-        why.push(if baseline.params.quick != current.params.quick {
-            "a quick run against a full one".to_string()
+        let sizes = (baseline.params.size(), current.params.size());
+        why.push(if sizes.0 != sizes.1 {
+            format!("a {} run against a {} one", sizes.1.name(), sizes.0.name())
         } else {
             format!(
                 "different run parameters ({})",
@@ -371,6 +372,14 @@ pub fn compare_best(baselines: &[Report], currents: &[Report], gates: &[(String,
         });
     }
 
+    // A comparable baseline that holds none of this run's metrics compared no
+    // number, such as a run of `allowed` set beside one of `allowed-bearer`:
+    // however alike the two runs are, nothing was judged.
+    if base.is_some() && !out.rows.iter().any(|row| row.baseline.is_some()) {
+        out.not_judged
+            .push("the baseline and this run share no metric".into());
+    }
+
     for (metric, max) in gates {
         match cur.get(metric) {
             Some(&v) if v > *max => out
@@ -501,7 +510,7 @@ fn fmt_value(metric: &str, v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{Allowed, IdleRss, Machine, Params, Scenarios, SlowNeighbour};
+    use crate::report::{Allowed, IdleRss, Machine, Params, Scenarios, Size, SlowNeighbour};
     use crate::stats::Summary;
 
     fn summary(p50: u64, p99: u64) -> Summary {
@@ -528,6 +537,7 @@ mod tests {
             },
             params: Params {
                 quick: false,
+                long: false,
                 warmup: 1,
                 requests: 1,
                 concurrency: vec![1],
@@ -818,7 +828,7 @@ mod tests {
             base.params,
             Params {
                 neighbour_concurrency: 200,
-                ..Params::defaults(false)
+                ..Params::defaults(Size::Full)
             }
         );
         let mut cur = base.clone();
@@ -870,6 +880,121 @@ mod tests {
         cur.params.quick = true;
         let o = compare(Some(&base), &cur, &[]);
         assert_eq!(o.not_judged, ["a quick run against a full one"]);
+    }
+
+    #[test]
+    fn a_long_run_is_compared_only_with_long_runs() {
+        let mut base = report(200, 100, 20_000);
+        base.params = Params::defaults(Size::Long);
+        let full = report(200, 100, 20_000);
+        let o = compare(Some(&base), &full, &[]);
+        assert_eq!(o.not_judged, ["a full run against a long one"]);
+
+        let mut long = report(200, 100, 20_000);
+        long.params = Params::defaults(Size::Long);
+        assert!(compare(Some(&base), &long, &[]).judged());
+        // In a report it says so, and other runs' reports stay as they were.
+        let json = serde_json::to_value(&long.params).unwrap();
+        assert_eq!(json["long"], true);
+        assert!(serde_json::to_value(&full.params)
+            .unwrap()
+            .get("long")
+            .is_none());
+    }
+
+    /// The committed long runs: 0.5.0's from the day it was released, and
+    /// 0.6.0's with 0.5.0's beside them from one session. Every one is a long
+    /// run of the call the bar's first row is about, and each set's runs are
+    /// alike, so that `compare` pools them a side.
+    #[test]
+    fn the_long_baselines_are_long_runs_alike() {
+        let load = |text: &str| -> Report { serde_json::from_str(text).unwrap() };
+        let sets = [
+            [
+                load(include_str!("../baselines/0.5.0-long-glibc-1.json")),
+                load(include_str!("../baselines/0.5.0-long-glibc-2.json")),
+                load(include_str!("../baselines/0.5.0-long-glibc-3.json")),
+            ],
+            [
+                load(include_str!("../baselines/0.5.0-long-static-musl-1.json")),
+                load(include_str!("../baselines/0.5.0-long-static-musl-2.json")),
+                load(include_str!("../baselines/0.5.0-long-static-musl-3.json")),
+            ],
+            [
+                load(include_str!("../baselines/0.6.0-long-glibc-1.json")),
+                load(include_str!("../baselines/0.6.0-long-glibc-2.json")),
+                load(include_str!("../baselines/0.6.0-long-glibc-3.json")),
+            ],
+            [
+                load(include_str!("../baselines/0.6.0-long-static-musl-1.json")),
+                load(include_str!("../baselines/0.6.0-long-static-musl-2.json")),
+                load(include_str!("../baselines/0.6.0-long-static-musl-3.json")),
+            ],
+            [
+                load(include_str!(
+                    "../baselines/0.5.0-beside-0.6.0-long-glibc-1.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.5.0-beside-0.6.0-long-glibc-2.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.5.0-beside-0.6.0-long-glibc-3.json"
+                )),
+            ],
+            [
+                load(include_str!(
+                    "../baselines/0.5.0-beside-0.6.0-long-static-musl-1.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.5.0-beside-0.6.0-long-static-musl-2.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.5.0-beside-0.6.0-long-static-musl-3.json"
+                )),
+            ],
+        ];
+        for run in sets.iter().flatten() {
+            assert_eq!(run.params, Params::defaults(Size::Long));
+            let [row] = run.scenarios.allowed_bearer.as_slice() else {
+                panic!("one allowed-bearer row");
+            };
+            assert_eq!((row.concurrency, row.gateway.n), (1, 30_000));
+            assert_eq!(row.direct.errors + row.gateway.errors, 0);
+        }
+        // Each build's runs pool against the other's, and a version's against
+        // the one measured beside it, as PERFORMANCE.md sets them side by side.
+        for (baseline, current) in [(0, 1), (2, 3), (4, 2), (5, 3)] {
+            let o = compare_best(&sets[baseline], &sets[current], &[]);
+            assert!(o.judged(), "{:?}", o.not_judged);
+            assert_eq!(o.runs, (3, 3));
+        }
+    }
+
+    /// Two runs alike in machine and parameters, but of different scenarios,
+    /// share no metric: the comparison judged nothing, and says so. One that
+    /// shares some metrics is still judged on those, and a limit on this run
+    /// is checked either way.
+    #[test]
+    fn runs_that_share_no_metric_are_not_judged() {
+        let mut base = report(200, 100, 20_000);
+        base.scenarios.allowed_bearer = std::mem::take(&mut base.scenarios.allowed);
+        (base.scenarios.slow_neighbour, base.scenarios.idle_rss) = (vec![], None);
+        let mut cur = report(200, 100, 20_000);
+        (cur.scenarios.slow_neighbour, cur.scenarios.idle_rss) = (vec![], None);
+        let limit = [("allowed.c1.ratio_p99".to_string(), 1.5)];
+        let o = compare(Some(&base), &cur, &limit);
+        assert_eq!(o.not_judged, ["the baseline and this run share no metric"]);
+        assert!(o.rows.iter().all(|r| r.verdict == Verdict::Unjudged));
+        assert_eq!(o.gate_failures.len(), 1, "{:?}", o.gate_failures);
+
+        // With one metric in common, that one is judged.
+        let mut base = report(200, 100, 20_000);
+        base.scenarios.idle_rss = None;
+        base.scenarios.slow_neighbour = vec![];
+        let o = compare(Some(&base), &report(200, 100, 20_000), &[]);
+        assert!(o.judged(), "{:?}", o.not_judged);
+        assert_eq!(verdict(&o, "allowed.c1.ratio_p99"), Verdict::Ok);
+        assert_eq!(verdict(&o, "idle_rss.idle_rss_kb"), Verdict::Unjudged);
     }
 
     #[test]

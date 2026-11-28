@@ -82,6 +82,9 @@ enum Cmd {
     /// Run the gateway: front the configured upstreams. Serves the client over
     /// stdio by default, or over Streamable HTTP with `--http`.
     Run {
+        /// The config file, or `-` to read it from standard input (with
+        /// `--http` only: stdio serving reads MCP there). `${VAR}` in its
+        /// string values is read from the environment.
         #[arg(long, default_value = "mcpdef.toml")]
         config: PathBuf,
         /// Override the active gateway profile (`[profile.<name>]`) for this run,
@@ -746,8 +749,30 @@ enum ReceiptsCmd {
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long, once a command is done, what it left running may go on before
+/// the process ends without it: a write to a stdout nobody reads can block
+/// for good, and the runtime would otherwise wait for it.
+const TEARDOWN: Duration = Duration::from_secs(1);
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Error: starting the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(run_main());
+    runtime.shutdown_timeout(TEARDOWN);
+    code
+}
+
+/// What `main` runs: the command the command line names, and what becomes
+/// of it.
+async fn run_main() -> ExitCode {
     // Before anything can build a TLS configuration: every TLS connection this
     // process makes runs on ring.
     mcpdef_transport::install_crypto_provider();
@@ -1739,6 +1764,9 @@ async fn cmd_bridge(bridge: Bridge, print_config: bool) -> Result<()> {
     let cfg = bridge.config()?;
     warn(&cfg);
     let gw = build_gateway(&cfg).await?;
+    // Heard from before the ready line: one sent once it is said stops it in
+    // order, as any after.
+    let stops = Stops::listen();
     // From here on stdout is the client's JSON-RPC channel, and nothing else
     // may be written to it: what the bridge has to say goes to stderr.
     eprintln!(
@@ -1748,7 +1776,7 @@ async fn cmd_bridge(bridge: Bridge, print_config: bool) -> Result<()> {
         bridge.spec,
         cfg.gateway.audit,
     );
-    serve_stdio(&gw).await
+    until_asked_to_stop(&gw, stops, serve_stdio(&gw)).await
 }
 
 /// `mcpdef connect` — see [`mcpdef::clients`].
@@ -2677,9 +2705,11 @@ fn cmd_bundle(cmd: BundleCmd) -> Result<()> {
             out,
             force,
         } => {
-            let text = std::fs::read_to_string(&config)
-                .with_context(|| format!("reading {}", config.display()))?;
-            let cfg = Config::parse(&text)
+            // `--config -` signs the config on standard input, as `validate` reads it.
+            let text = mcpdef::config::read_text(&config)?;
+            // What a node runs under --bundle-trust is the signed text itself, never
+            // read from its environment: a config that writes `${…}` is not signed.
+            let cfg = Config::parse_held(&text)
                 .with_context(|| format!("parsing TOML {}", config.display()))?;
             let checked = cfg.check(false);
             if !checked.errors.is_empty() {
@@ -2944,6 +2974,12 @@ fn load_for_reload(
 /// returned too, for the node's floor to be raised to once the config runs
 /// ([`raise_floor`]).
 fn load_held(path: &Path, lock: Option<&Keys>) -> Result<(Config, String, Option<bundle::Bundle>)> {
+    if lock.is_some() && mcpdef::config::is_stdin(path) {
+        anyhow::bail!(
+            "--bundle-trust runs only a config the signed bundle beside it holds, and a config \
+             on standard input (--config -) has no bundle beside it: give the config's path"
+        );
+    }
     match lock {
         None => {
             let (cfg, text) = Config::load_text(path)?;
@@ -3028,8 +3064,21 @@ fn validated(path: &Path, mut cfg: Config, profile_override: Option<String>) -> 
 /// than 0 and 2 a client takes as the hook failing, and goes on with the call.
 /// With `bundle_trust`, a config the signed bundle beside it does not hold is
 /// one MCPdef cannot judge by: the call is refused, by the bundle's rule.
+/// `--config -` reads the config from standard input, which a command that
+/// reads its own input there cannot share.
+fn stdin_is_free(path: &Path, what: &str) -> Result<()> {
+    if mcpdef::config::is_stdin(path) {
+        anyhow::bail!(
+            "--config - reads the config from standard input, and {what} reads standard input \
+             too: give the config's path"
+        );
+    }
+    Ok(())
+}
+
 fn cmd_hook(path: &Path, client: &str, bundle_trust: Option<&Path>) -> Result<()> {
     use std::io::{Read as _, Write as _};
+    stdin_is_free(path, "the hook (its event)")?;
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         report(panic);
@@ -3367,6 +3416,17 @@ async fn cmd_run(
     http: bool,
     bundle_trust: Option<&Path>,
 ) -> Result<()> {
+    if !http {
+        stdin_is_free(path, "serving MCP over stdio (add --http)")?;
+    }
+    // Before the keys are read: a config on standard input has no bundle
+    // beside it, and that, not what the keys make of `-`, is the error.
+    if bundle_trust.is_some() && mcpdef::config::is_stdin(path) {
+        anyhow::bail!(
+            "--bundle-trust runs only a config the signed bundle beside it holds, and a config \
+             on standard input (--config -) has no bundle beside it: give the config's path"
+        );
+    }
     let keys = bundle_trust
         .map(|keys| bundle_keys(keys, path))
         .transpose()?;
@@ -3529,9 +3589,13 @@ async fn cmd_run(
             gw.clone(),
             env!("CARGO_PKG_VERSION"),
         )
-        .with_reloads(admin_reloads.clone())
-        .with_config_path(path)
-        .with_listening(
+        .with_reloads(admin_reloads.clone());
+        // A config from standard input has no file for the console to show.
+        let state = match mcpdef::config::is_stdin(path) {
+            true => state,
+            false => state.with_config_path(path),
+        };
+        let state = state.with_listening(
             mcp_listener.as_ref().and_then(|l| l.local_addr().ok()),
             admin_listener.as_ref().and_then(|l| l.local_addr().ok()),
         );
@@ -3598,6 +3662,9 @@ async fn cmd_run(
         None => (None, None),
     };
 
+    // Heard from before the ready line too: a SIGTERM or SIGINT sent once the
+    // gateway says it is ready stops it in order.
+    let stops = Stops::listen();
     eprintln!("{ready}");
     if let (Some(admin_state), Some(listener)) = (admin, admin_listener) {
         let scheme = if admin_tls.is_some() { "https" } else { "http" };
@@ -3612,6 +3679,7 @@ async fn cmd_run(
         });
     }
 
+    let stopping = gw.clone();
     let serving = async move {
         match (mcp_listener, mcp_tls) {
             (Some(listener), Some(tls)) if tls_on => {
@@ -3626,10 +3694,126 @@ async fn cmd_run(
     };
     // The reload loop runs on this task, beside the listener: it waits nearly
     // always, and a task of its own would wake a worker thread to do that.
+    let serving = async {
+        tokio::select! {
+            served = serving => served,
+            // It never ends: it runs until dropped.
+            () = reloads => Ok(()),
+        }
+    };
+    until_asked_to_stop(&stopping, stops, serving).await
+}
+
+/// How long what is in flight has to finish once MCPdef is asked to stop.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Serve until `serving` ends, or MCPdef is asked to stop, as `stops` hears:
+/// `SIGTERM`, or `SIGINT` (Ctrl-C). Then every listen stream ends with its
+/// completion result, the listener takes no new connection, and what is in
+/// flight has [`STOP_GRACE`] to finish and be recorded. A second signal stops
+/// it at once.
+async fn until_asked_to_stop(
+    gw: &mcpdef::Gateway,
+    mut stops: Stops,
+    serving: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let mut serving = std::pin::pin!(serving);
     tokio::select! {
-        served = serving => served,
-        // It never ends: it runs until dropped.
-        () = reloads => Ok(()),
+        served = &mut serving => return served,
+        () = stops.next() => {}
+    }
+    gw.shut_down();
+    let said = say(format!(
+        "mcpdef: stopping: each listen stream is ended, and what is in flight has {}s to finish",
+        STOP_GRACE.as_secs()
+    ));
+    let served = tokio::select! {
+        served = &mut serving => served,
+        () = tokio::time::sleep(STOP_GRACE) => Ok(()),
+        () = stops.next() => Ok(()),
+    };
+    // What it said as it stopped is out by now, unless stderr will not take
+    // it.
+    let _ = tokio::time::timeout(TEARDOWN, said).await;
+    served
+}
+
+/// Say `line` on stderr from a thread of its own, so that a stderr nobody
+/// reads cannot hold up what MCPdef is doing. Done once it is said, or once
+/// it cannot be.
+fn say(line: String) -> tokio::sync::oneshot::Receiver<()> {
+    let (said, saying) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("mcpdef-say".into())
+        .spawn(move || {
+            eprintln!("{line}");
+            let _ = said.send(());
+        });
+    saying
+}
+
+/// What asks MCPdef to stop, listened for from when it is made until it is
+/// dropped: a signal that comes between two waits for one is still heard.
+#[cfg(unix)]
+struct Stops {
+    terminate: Option<tokio::signal::unix::Signal>,
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+/// What asks MCPdef to stop: Ctrl-C.
+#[cfg(not(unix))]
+struct Stops;
+
+impl Stops {
+    /// Listen for `SIGTERM` and `SIGINT` from now on, each that can be. One
+    /// that cannot keeps its default, and ends MCPdef at once.
+    #[cfg(unix)]
+    fn listen() -> Stops {
+        use tokio::signal::unix::{signal, SignalKind};
+        let listen = |kind: SignalKind, name: &str| match signal(kind) {
+            Ok(signal) => Some(signal),
+            Err(e) => {
+                eprintln!("mcpdef: cannot listen for {name} ({e}); it ends MCPdef at once");
+                None
+            }
+        };
+        Stops {
+            terminate: listen(SignalKind::terminate(), "SIGTERM"),
+            interrupt: listen(SignalKind::interrupt(), "SIGINT"),
+        }
+    }
+
+    /// Listen for Ctrl-C. One that comes while nothing waits for it ends
+    /// MCPdef at once, as Windows does when no handler takes it.
+    #[cfg(not(unix))]
+    fn listen() -> Stops {
+        Stops
+    }
+
+    /// The next `SIGTERM` or `SIGINT` of those listened for; never, where
+    /// neither is.
+    #[cfg(unix)]
+    async fn next(&mut self) {
+        async fn heard(signal: &mut Option<tokio::signal::unix::Signal>) {
+            if let Some(signal) = signal {
+                if signal.recv().await.is_some() {
+                    return;
+                }
+            }
+            std::future::pending().await
+        }
+        tokio::select! {
+            () = heard(&mut self.terminate) => {}
+            () = heard(&mut self.interrupt) => {}
+        }
+    }
+
+    /// The next Ctrl-C; never, where it cannot be listened for.
+    #[cfg(not(unix))]
+    async fn next(&mut self) {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -3952,6 +4136,9 @@ fn cmd_admin_token() -> Result<()> {
 /// `mcpdef auth test`: the token verified as the listener verifies it, and
 /// what it names.
 async fn cmd_auth_test(path: &Path, token: Option<String>, file: Option<&Path>) -> Result<()> {
+    if token.as_deref() == Some("-") {
+        stdin_is_free(path, "--token -")?;
+    }
     let cfg = Config::load(path)?;
     let auth = &cfg.gateway.auth;
     let takes_tokens = auth.takes(AuthMethod::Bearer) || auth.takes(AuthMethod::Key);

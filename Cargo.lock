@@ -1367,7 +1367,7 @@ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "mcpdef"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-audit"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "fd-lock",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-auth"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "jsonwebtoken",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1461,11 +1461,11 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-console"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "mcpdef-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1475,14 +1475,14 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-inspect"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "mcpdef-pin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "serde",
@@ -1495,21 +1495,22 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-policy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "mcpdef-core",
  "proptest",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
 name = "mcpdef-ratelimit"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "mcpdef-sandbox"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "mcpdef-core",
@@ -1523,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-secrets"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "secrecy",
  "serde",
@@ -1535,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-testkit"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "hyper",
@@ -1552,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "mcpdef-transport"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",

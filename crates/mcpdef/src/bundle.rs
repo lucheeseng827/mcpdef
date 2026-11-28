@@ -458,7 +458,7 @@ pub fn succeeds(
     // The floor of the state kept now, and of the one the bundle names,
     // which a bundle may move, as `apply` reads them.
     let mut dirs = vec![state_dir.to_path_buf()];
-    if let Ok(new) = Config::parse(&bundle.config) {
+    if let Ok(new) = Config::parse_held(&bundle.config) {
         dirs.push(PathBuf::from(new.gateway.state_dir));
         dirs.dedup();
     }
@@ -501,8 +501,8 @@ pub fn admit(config: &Path, keys: &Keys) -> Result<Admitted> {
         let bundle = held(config, text.as_bytes(), keys)
             .verdict
             .map_err(not_run)?;
-        let parsed =
-            Config::parse(&text).with_context(|| format!("parsing TOML {}", config.display()))?;
+        let parsed = Config::parse_held(&text)
+            .with_context(|| format!("parsing TOML {}", config.display()))?;
         let floor = highest_floor(&[PathBuf::from(&parsed.gateway.state_dir)])?;
         admits(floor.as_ref(), &bundle).map_err(not_run)?;
         Ok(Admitted {
@@ -561,6 +561,9 @@ pub fn apply(bundle: &Path, keys: &Keys, config: &Path) -> Result<Applied> {
     let bytes = std::fs::read(bundle).with_context(|| format!("reading {}", bundle.display()))?;
     let file = sha256(&bytes);
     let before = std::fs::read(config).ok();
+    // The config in effect, read as it ran: before the first bundle it was
+    // held to none, and may read `${VAR}`, which `parse_held` refuses. Lost,
+    // its ledger, its digest and its `state_dir` floor would go with it.
     let old = before
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -595,7 +598,7 @@ pub fn apply(bundle: &Path, keys: &Keys, config: &Path) -> Result<Applied> {
     let opened = open(&text, keys).map_err(|r| refused(r, None, old.as_ref()))?;
     // The ledger the refusal of a verified bundle goes to: the one in effect,
     // else the bundle's own, which a trusted key vouches for.
-    let new = match Config::parse(&opened.config) {
+    let new = match Config::parse_held(&opened.config) {
         Ok(new) => new,
         Err(e) => {
             let errors = vec![format!("{e:#}")];

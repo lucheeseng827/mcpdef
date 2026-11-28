@@ -1,56 +1,62 @@
 # MCPdef performance
 
 What the gateway adds to a tool call, measured on a named machine. This page also gives the
-bar the project holds itself to, row by row, including the rows it does not meet yet, where a
+bar the project holds itself to, row by row, met or not, where a
 call's time goes, how long it takes from installing MCPdef to its first governed call, and how
 to measure it yourself. Every number comes from
 [`mcpdef-bench`](../crates/mcpdef-bench/README.md), except the profile in
-[Where the time goes](#where-the-time-goes) and the install times in
+[Where the time goes](#where-the-time-goes), the token's check timed on its own in
+[Long runs](#long-runs), and the install times in
 [The first governed call](#the-first-governed-call), which say how they were made. The harness
 runs the real release binary in front of mock upstreams and checks every reply as well as
 timing it.
 
 ## In short
 
-The gateway as of [the build changes](#the-build) made after 0.4.0, on a 4-vCPU cloud VM. The
-client, the gateway and the upstream all run on that one machine, with one client calling:
+0.6.0's gateway, on a 4-vCPU cloud VM. The client, the gateway and the upstream all run on that
+one machine, with one client calling:
 
 | Added to a call | allowed | allowed, with a bearer token checked | refused by the allowlist |
 |---|---|---|---|
-| static musl build, p50 | +109–143 µs | +169–190 µs | 0 to +21 µs |
-| static musl build, p99 | +400–552 µs | +382–489 µs | +14 to +34 µs |
-| glibc build, p50 | +113–128 µs | +154–212 µs | +6 to +15 µs |
-| glibc build, p99 | +246–460 µs | +395–804 µs | −23 to +92 µs |
+| static musl build, p50 | +81–94 µs | +111–119 µs | +4 to +10 µs |
+| static musl build, p99 | +126–161 µs | +173–239 µs | −5 to +69 µs |
+| glibc build, p50 | +75–92 µs | +90–117 µs | −1 to +5 µs |
+| glibc build, p99 | +96–191 µs | +157–188 µs | −22 to +25 µs |
 
-For scale, a direct call to the same upstream took 71–95 µs at the median and 165–240 µs at
+For scale, a direct call to the same upstream took 60–71 µs at the median and 104–147 µs at
 p99. A refusal comes back about as fast as a direct call to the server would have.
 
-Idle, fronting ten servers, the gateway holds 8.6–8.7 MiB resident (static musl) or
-9.8–10.2 MiB (glibc). The release tarballs and the container image carry the static musl
+Idle, fronting ten servers, the gateway holds 10.4 MiB resident (static musl) or
+12.3–12.6 MiB (glibc). The release tarballs and the container image carry the static musl
 build.
 
-**The bar for an allowed call with cached keys is 500 µs added at p99. The static musl build
-met it in all three runs, at +382–489 µs. The glibc build went over in one run of three.**
-Each of those runs times 3,000 calls, as every table on this page does. Over runs ten times
-as long, both builds sit at the bar rather than under it: +440–675 µs (static musl) and
-+495–529 µs (glibc), where the builds before the changes measured +751–813 µs and
-+547–598 µs. [Where the time goes](#where-the-time-goes) says why the rest of the tail is
-hard to move from inside the gateway.
+**The bar for an allowed call with cached keys is 500 µs added at p99, held from 0.6.0 to runs
+of 30,000 calls. 0.6.0's gateway met it on both builds in each of its 21 long runs, over four
+sessions on one VM within an hour: at most +363 µs, and +202–255 µs in the session whose
+reports are committed.** The code did not move that tail: 0.5.0's, alternated with 0.6.0's,
+measured alike. The host did. On the day 0.5.0's long runs were committed, a VM of the same
+type put 0.5.0's glibc build at the bar or over it in two runs of three
+([Long runs](#long-runs)).
+[Where the time goes](#where-the-time-goes) says why the tail is hard to move from inside the
+gateway.
 
 The bar's other four rows are met: refused calls and idle memory, above, and these two:
 
 - **The fsync mode.** With `[gateway] audit_fsync` on, an answer means its audit record is on
-  disk. The same call then costs another 0.28–0.39 ms at the median, and most of that is the
+  disk. The same call then costs another 0.29–0.37 ms at the median, and most of that is the
   disk's own `fdatasync`. This VM's disk is faster than the one 0.4.0's numbers came from,
   where the row was not met.
 - **A fresh WASM instance.** One instance of a compiled component takes 19–20 µs at the
-  median and 39–50 µs at p99.
+  median and 39–50 µs at p99, measured on the gateway after 0.4.0's build changes. The
+  sandbox has not changed since.
 
-**This is not the VM 0.4.0's numbers came from**, though it is of the same type. 0.4.0's own
-build, measured here, adds 145–211 µs at the median and 261–584 µs at p99 to a call with a
-token, over 17 runs, where that VM measured 225–294 µs and 901–1,444 µs. Most of the
-difference from 0.4.0's numbers is the machine. [The build](#the-build) measures each change
-against the build before it, on this VM. 0.4.0's reports stay committed.
+**Another VM of this type, or another hour on the same one, measures differently, by more
+than most changes do.** 0.4.0's numbers came from another VM of the same type. 0.4.0's own build, measured again on
+the VM [the build changes](#the-build) were measured on, added 145–211 µs at the median and
+261–584 µs at p99 to a call with a token, over 17 runs, where 0.4.0's VM had measured
+225–294 µs and 901–1,444 µs. So each change is measured beside the build before it, in one
+session, as [The build](#the-build) and [Long runs](#long-runs) were. The earlier reports stay
+committed.
 
 **From installing MCPdef to its first governed call** takes about 2 s from the release
 tarball, nearly all of it the download: README.md's commands take 9–14 ms after it.
@@ -61,10 +67,13 @@ mcpdef` installs the release binary instead.
 ## How it was measured
 
 - **Machine.** A 4-vCPU cloud VM under Firecracker: an Intel Xeon Processor @ 2.10 GHz,
-  15.7 GiB of memory, Linux 6.18. The host is shared, so a busy neighbour can move the tail.
-- **Binaries.** Both builds are of the gateway's code after 0.4.0, at the change that made
-  [the build changes](#the-build). Each used Rust 1.94.1 and the workspace's release profile:
-  `opt-level = "s"` with Wasmtime's largest crates at `"z"`, LTO, one codegen unit, stripped.
+  15.7 GiB of memory, Linux 6.18. The host is shared, so a busy neighbour can move the tail,
+  by more than most changes to MCPdef move it ([Long runs](#long-runs)).
+- **Binaries.** Both builds are of 0.6.0's gateway, measured at its last change to a call's
+  path (`f8a2edf00`), before the release's version bump, and 0.5.0's (`872ff093e`) were
+  measured beside them. Each
+  used Rust 1.99.0 and the workspace's release profile: `opt-level = "s"` with Wasmtime's
+  largest crates at `"z"`, LTO, one codegen unit, stripped.
   - **glibc** (`x86_64-unknown-linux-gnu`) is what a build from a checkout of the source gives
     on most Linux distributions. `cargo install mcpdef` is not that build: a crate from
     crates.io does not carry the workspace's profile, so cargo builds it with its own
@@ -95,18 +104,18 @@ mcpdef` installs the release binary instead.
   difference of two percentiles, not a percentile of per-call differences.
   - A refused call never reaches an upstream. For it, "added" is how much longer the refusal
     took than the direct call. A negative number means the refusal was quicker.
-- **Ranges.** Each build ran three times in full (`mcpdef-bench run`, without `--quick`).
-  Each number here is the range over those three runs. No run was discarded. The longer
-  runs took 30,000 calls instead (`--requests 30000`), three times for each build, with one
-  client.
+- **Ranges.** In one session, each build ran three times in full (`mcpdef-bench run`,
+  without `--quick`) and three times long (`--long`, [Long runs](#long-runs)). 0.6.0's builds
+  and 0.5.0's alternated run by run, the order turning each round. Each number here is the
+  range over those three runs. No run was discarded.
 - **The fsync row.** The ledgers lived on the VM's root filesystem: ext4 on a virtio disk
   that reports a write-back cache, so each `fsync` reaches the host.
 
 ## Where the time goes
 
-This is the one section whose numbers do not come from `mcpdef-bench` alone. The gateway
-was built with timers around each step of a call, which no release carries, and run under
-the harness three times, with one client, on the VM above. It was the build from before
+This section's numbers do not come from `mcpdef-bench` alone. The gateway was built with
+timers around each step of a call, which no release carries, and run under the harness three
+times, with one client, on a VM of the type above. It was the build from before
 [the build changes](#the-build) (`opt-level = "z"`).
 
 | Step of an allowed call | p50 | p99 |
@@ -148,11 +157,17 @@ not taken:
 - **Caching validated tokens.** It would take most of the token's 42–45 µs off a call that
   repeats a token. MCPdef checks every call's signature and claims instead, and this page's
   numbers include that check.
+- **`TCP_NODELAY` on the listener's connections.** axum leaves Nagle's algorithm on for a
+  connection the listener accepts. The gateway's own connections to an upstream have it off,
+  as reqwest makes them. Turning it off on the listener's side too, in alternating long runs
+  of 0.6.0's gateway, left a call with a token at +274–364 µs at p99, where the same code without
+  it added +260–339 µs. Each side writes a message in one go, and the client sends its next
+  request only once it has the answer, so Nagle has nothing to hold back.
 
 ## The build
 
 Two changes to how the release is built. Each was measured against the build before it, on
-this VM, in alternating runs with one harness.
+a VM of the type above, in alternating runs with one harness.
 
 **The optimization level.** The release was built at `opt-level = "z"`, the smallest. It is
 now built at `"s"`, except for Wasmtime's compiler, parser and WASI, which stay at `"z"`.
@@ -204,30 +219,34 @@ published because contention is where a regression in locking or allocation show
 
 | | glibc build | static musl build |
 |---|---|---|
-| Allowed, added p50 | +611–702 µs | +403–579 µs |
-| Allowed, added p99 | +1.74–1.97 ms | +1.31–2.80 ms |
-| Allowed, calls per second through the gateway | 15,300–16,500 | 17,000–19,700 |
-| Allowed with a bearer token, added p50 | +832–986 µs | +573–762 µs |
-| Allowed with a bearer token, added p99 | +2.00–3.48 ms | +1.95–3.35 ms |
-| Allowed with a bearer token, calls per second | 11,100–13,500 | 13,100–16,500 |
-| Refused, calls per second | 27,900–31,000 | 25,200–29,600 |
+| Allowed, added p50 | +505–653 µs | +319–346 µs |
+| Allowed, added p99 | +1.16–1.69 ms | +1.23–1.32 ms |
+| Allowed, calls per second through the gateway | 16,600–18,700 | 22,500–22,600 |
+| Allowed with a bearer token, added p50 | +751–850 µs | +479–610 µs |
+| Allowed with a bearer token, added p99 | +1.61–2.04 ms | +1.91–2.14 ms |
+| Allowed with a bearer token, calls per second | 13,500–15,000 | 16,100–18,100 |
+| Refused, calls per second | 33,300–40,200 | 32,500–34,500 |
 
-Direct calls to the upstream ran at 51,000–59,600 a second.
+Direct calls to the upstream ran at 48,400–59,800 a second.
 
 ## Memory and isolation
 
 | | glibc build | static musl build |
 |---|---|---|
-| Resident, idle, fronting 10 servers, console on | 9.8–10.2 MiB | 8.6–8.7 MiB |
-| of which anonymous (heap and stacks) | 1.5 MiB | 2.1 MiB |
-| Resident after 1,000 calls | 10.6–11.1 MiB | 9.6 MiB |
+| Resident, idle, fronting 10 servers, console on | 12.3–12.6 MiB | 10.4 MiB |
+| of which anonymous (heap and stacks) | 1.5 MiB | 2.1–2.2 MiB |
+| Resident after 1,000 calls | 13.6–13.9 MiB | 11.9–12.1 MiB |
 
 These figures are for the gateway process alone. The ten stdio servers it starts run as
 processes of their own and are not counted. The rest of the resident set is file-backed,
 mostly the executable's own pages.
 
+0.6.0's gateway holds more than 0.5.0's, measured beside it: 0.5–0.9 MiB more idle on glibc
+and 0.5 MiB more on the static build, nearly all of it file-backed, since its binary is 4 %
+bigger. After 1,000 calls the difference is 0.9–1.4 MiB, of which 0.2–0.8 MiB is anonymous.
+
 **Isolation.** In this test, one of 20 upstreams takes 5 s to answer. Eight clients call
-the other 19. Their p99 was 0.89–1.08 times what it was with nothing slow in flight. That
+the other 19. Their p99 was 0.91–1.10 times what it was with nothing slow in flight. That
 holds over HTTP and over stdio, on both builds. A ratio of 1 means the slow server holds no
 one up. A gateway that queues calls behind a slow one shows a ratio in the thousands: the
 gateway before calls ran concurrently measured 1,515× over HTTP and 2,190× over stdio.
@@ -309,30 +328,31 @@ bar. The rows MCPdef does not meet are listed as not met, not left out.
 
 | Path | Bar | glibc build | static musl build | Status |
 |---|---|---|---|---|
-| Allowed `tools/call`, cached keys, ledger record flushed without fsync | < 500 µs | +395–804 µs | +382–489 µs | **Met on the static build.** glibc went over in one run of three, and over longer runs both are at the bar |
-| The same, with an fsync per ledger record | < 3 ms | +1.08–1.53 ms | +0.86–1.48 ms | **Met** on this VM's disk |
-| Refused call | < 100 µs | −23 to +92 µs | +14 to +34 µs | **Met** |
+| Allowed `tools/call`, cached keys, ledger record flushed without fsync | < 500 µs, over 30,000 calls | +211–255 µs | +202–240 µs | **Met** on both builds, in each long run. 0.6.0's code measures as 0.5.0's does, and on the day 0.5.0's long runs were committed, a VM of this type put its glibc build at the bar or over it in two runs of three: the margin is the host's as much as MCPdef's ([Long runs](#long-runs)) |
+| The same, with an fsync per ledger record | < 3 ms | +0.73–0.91 ms | +0.82–1.00 ms | **Met** on this VM's disk |
+| Refused call | < 100 µs | −22 to +25 µs | −5 to +69 µs | **Met** |
 | Cold instantiation of a WASM component | < 1 ms | 39–50 µs | 55–63 µs | **Met** |
-| Resident memory, idle, 10 servers fronted | < 30 MB | 9.8–10.2 MiB | 8.6–8.7 MiB | **Met** |
+| Resident memory, idle, 10 servers fronted | < 30 MB | 12.3–12.6 MiB | 10.4 MiB | **Met** |
 
-- **First row.** At the median, MCPdef adds 169–190 µs to that call on the static build and
-  154–212 µs on glibc.
-  - The p99 of 3,000 calls moves from run to run by more than the build changes moved it.
-    Over 30,000 calls the spread is narrower, and both builds sit at the bar: +440–675 µs
-    (static) and +495–529 µs (glibc).
+- **First row.** Over 30,000 calls, MCPdef adds 111–120 µs to that call at the median on
+  glibc and 112–119 µs on the static build.
+  - The p99 of 3,000 calls moves from run to run by more than the build changes moved it,
+    so from 0.6.0 the row is held to runs of 30,000 calls. Over 3,000 calls, in the same
+    session, the call added +157–188 µs at p99 on glibc and +173–239 µs on the static build.
+    In an earlier session that hour, one 3,000-call run of the glibc build added +623 µs.
   - Most of that tail is the second round trip's and the VM's, not the gateway's own work
     ([Where the time goes](#where-the-time-goes)).
 - **Second row.** With `[gateway] audit_fsync` on, each ledger record is `fsync`ed before the
   answer.
-  - At the median that adds 0.45–0.56 ms to the call, 0.28–0.39 ms more than the same call
+  - At the median that adds 0.41–0.46 ms to the call, 0.29–0.37 ms more than the same call
     without it.
-  - Most of it is the disk's. On this VM, a bare `write` and `fdatasync` of one ledger line,
-    once a millisecond as the single client's calls arrive, takes 0.31–0.34 ms at p50 and
-    0.92–1.13 ms at p99 by itself. On the VM 0.4.0's numbers came from, the same took
-    0.42 ms and 3.6 ms, and the row was not met there. The row belongs to the disk as much as
-    to MCPdef.
+  - Most of it is the disk's. On a VM of this type, a bare `write` and `fdatasync` of one
+    ledger line, once a millisecond as the single client's calls arrive, takes 0.31–0.34 ms
+    at p50 and 0.92–1.13 ms at p99 by itself. On the VM 0.4.0's numbers came from, the same
+    took 0.42 ms and 3.6 ms, and the row was not met there. The row belongs to the disk as
+    much as to MCPdef.
   - With sixteen clients, the `fsync`s overlap and share the disk's time. The gateway still
-    answers 6,500–7,900 calls a second, against 11,100–16,500 without the mode.
+    answers 7,900–8,700 calls a second, against 13,500–18,100 without the mode.
 - **Fourth row.** `mcpdef-sandbox` compiles a component once: 463–518 ms (glibc) for the
   201 KiB `echo` fixture. Each instance after that gets a store, a memory and a WASI context
   of its own.
@@ -345,6 +365,68 @@ bar. The rows MCPdef does not meet are listed as not met, not left out.
   - The static column was measured before the build changes, on the VM 0.4.0's numbers came
     from, with the harness itself built static. The crates the sandbox runs in stay at
     `"z"`.
+  - The row was not measured again for 0.6. Its numbers are those of the gateway after
+    0.4.0's build changes: `mcpdef-sandbox` has not changed since, and Wasmtime only by a
+    patch release, 36.0.18 to 36.0.19.
+
+## Long runs
+
+The bar's first row is a p99, and the p99 of 3,000 calls sits at the edge of their slowest
+1%: 30 calls. Between runs of one binary it moves by more than [the build changes](#the-build)
+moved it. A long run (`mcpdef-bench run --long`) times 30,000 calls from one client, so its
+slowest 1% is 300. From 0.6.0, the first row is held to long runs: under 500 µs in each of
+three runs of each build.
+
+0.6.0's gateway and 0.5.0's, three long runs of each build, in the session that measured this
+page's other numbers, alternating builds and versions:
+
+| Added to a call, one client | 0.6.0, glibc | 0.6.0, static musl | 0.5.0, glibc | 0.5.0, static musl |
+|---|---|---|---|---|
+| allowed, p50 | +77–91 µs | +81–96 µs | +78–87 µs | +83–86 µs |
+| allowed, p99 | +135–244 µs | +132–148 µs | +124–157 µs | +120–145 µs |
+| allowed with a bearer token, p50 | +111–120 µs | +112–119 µs | +108–114 µs | +114–119 µs |
+| allowed with a bearer token, p99 | **+211–255 µs** | **+202–240 µs** | +187–349 µs | +216–272 µs |
+
+For scale, a direct call to the same upstream took 67–72 µs at the median and 129–157 µs at
+p99.
+
+- **The first row is met on both builds.** Each of 0.6.0's six runs here stayed under 500 µs.
+  So did each of its 15 long runs in three more sessions on the same VM, all four within
+  about an hour, the slowest at +363 µs.
+- **The code did not move the tail.** One of those sessions alternated 0.5.0's gateway, 0.6.0's
+  and four points between them, glibc builds, three long runs each. With a token, the points
+  added +219 to +357 µs at p99, 0.5.0's +258 to +329 µs, with no step between any two of them
+  past the runs' own spread. 0.6.0's changes neither bought this margin nor spent it.
+- **The host moved it.** In the three sessions that ran it, 0.5.0's code added +187 to +567 µs
+  with a token at p99, and went over the bar once. On the day its long runs were committed, a
+  VM of the same type measured it at +461–529 µs, and its glibc build at the bar or over it in
+  two runs of three. A busy neighbour on the host moves this tail by more than MCPdef's code
+  has. An hour noisier than these could put 0.6.0's gateway at the bar.
+- **So a change to a call's path is measured beside the code before it, in one session.**
+  Build both, and alternate them run by run, as these sessions did. A report from another day
+  is no baseline for it.
+- **With a token, the tail grows by more than the check takes, by an amount that moves with
+  the host.** In each run here, through the gateway, a call with a token took 17–38 µs longer
+  than one without at the median, about what the check costs: timed alone in one process,
+  30,000 times, the check of the harness's token took 21 µs at the median and 36–38 µs at
+  p99, the RS256 signature 18–19 µs and 32–34 µs of it, on a VM of another type, an Intel
+  Xeon @ 2.30 GHz. At p99 the difference was 0–196 µs here, and 161–292 µs on the day 0.5.0's
+  runs were committed. The two calls are timed one after the other, seconds apart, so the
+  difference of their p99s carries the difference between those two stretches of the host.
+- **How they were built.** Each version's code, with Rust 1.99.0 and the workspace's release
+  profile, as the release builds it: the static build for `x86_64-unknown-linux-musl` with
+  `musl-gcc`, on mimalloc. 0.6.0's harness measured both versions. Each long run took about
+  20 s.
+- **Every run here is committed,** since the row holds each run to the bar:
+  `0.6.0-long-glibc-1.json` to `-3.json` and `0.6.0-long-static-musl-1.json` to `-3.json`,
+  and 0.5.0's beside them, `0.5.0-beside-0.6.0-long-glibc-1.json` to `-3.json` and
+  `0.5.0-beside-0.6.0-long-static-musl-1.json` to `-3.json`, in
+  `crates/mcpdef-bench/baselines/`. The other three sessions' reports are not. 0.5.0's own
+  long runs, from the day they were committed, stay: `0.5.0-long-glibc-1.json` to `-3.json`
+  and `0.5.0-long-static-musl-1.json` to `-3.json`.
+- **Earlier long runs,** of the gateway as of [the build changes](#the-build), measured
+  +440–675 µs (static musl) and +495–529 µs (glibc) with a token. The builds before those
+  changes measured +751–813 µs and +547–598 µs.
 
 ## What these numbers do not cover
 
@@ -360,9 +442,11 @@ bar. The rows MCPdef does not meet are listed as not met, not left out.
 - **A call into a WASM server.** Making an instance is measured; running a call in one is not.
 - **A build from crates.io.** `cargo install mcpdef` builds with cargo's default release
   profile, not the workspace's.
-- **Other machines.** Absolute numbers belong to the machine they were measured on, as the
-  difference from 0.4.0's VM shows. To compare two machines, use ratios measured within one
-  run, as `mcpdef-bench compare` does.
+- **Other machines, and other hours.** Absolute numbers belong to the machine they were
+  measured on, as the difference from 0.4.0's VM shows, and to the hour: on one VM, the same
+  code's tail moved by hundreds of microseconds between sessions an hour apart
+  ([Long runs](#long-runs)). To compare two machines, use ratios measured within one run, as
+  `mcpdef-bench compare` does.
 
 ## Run it yourself
 
@@ -385,7 +469,22 @@ cargo build --release --locked -p mcpdef --target x86_64-unknown-linux-musl
     --out musl.json --note "static musl build"
 ```
 
-To compare two reports from the same machine, for example before and after a change:
+The bar's first row is held to long runs: 30,000 calls from one client, of the allowed call
+with and without a token, about 20 s each. Run each build three times, alternating
+builds, as [Long runs](#long-runs) did. A run in which a call did not come back as expected
+exits 1, and the loop stops there. To measure a change, build the code before it too, and
+alternate the two in the same loop:
+
+```sh
+for run in 1 2 3; do
+  ./target/release/mcpdef-bench run --long --out "glibc-long-$run.json" || break
+  ./target/release/mcpdef-bench run --long --mcpdef target/x86_64-unknown-linux-musl/release/mcpdef \
+      --out "musl-long-$run.json" || break
+done
+```
+
+To compare reports from the same machine and session, for example before and after a
+change:
 
 ```sh
 ./target/release/mcpdef-bench compare --baseline before.json --current after.json \
@@ -421,7 +520,8 @@ One job on one runner does this:
      code;
    - idle resident memory exceeds 30 MB;
    - a slow neighbour's p99 ratio exceeds 1.5;
-   - the release binary grows by more than 10 %.
+   - the release binary grows by more than 10 %;
+   - a call in a run, on either side, did not come back as expected.
 
 All four runs come from the same runner, minutes apart, so the runner's speed cancels out.
 The gate compares each change with the code before it, not with this page. A CI runner is
@@ -433,20 +533,26 @@ says it does.
 
 ## The reports behind this page
 
-The median run of each build is committed. Each report holds every percentile, the machine
-and the run's parameters:
+The median full run of each build is committed, 0.6.0's and 0.5.0's beside it. Each report
+holds every percentile, the machine and the run's parameters. All are in
+`crates/mcpdef-bench/baselines/`:
 
-- `crates/mcpdef-bench/baselines/release-build-glibc.json`, every row but the static WASM one
-- `crates/mcpdef-bench/baselines/release-build-static-musl.json`, the static gateway
-- `crates/mcpdef-bench/baselines/wasm-instantiate-static-musl.json`, the WASM row with the
-  harness itself built static, since the sandbox runs in the harness
+- `0.6.0-glibc.json` and `0.6.0-static-musl.json`, every row but the WASM one
+- `0.5.0-beside-0.6.0-glibc.json` and `0.5.0-beside-0.6.0-static-musl.json`, 0.5.0's builds in
+  the same session
+- `release-build-glibc.json`, the gateway after 0.4.0's build changes, with the WASM row's
+  glibc column, and `wasm-instantiate-static-musl.json`, its static column, with the harness
+  itself built static, since the sandbox runs in the harness
 
 The median run is the one whose added p99 for an allowed call with a token, with one client,
 was the middle of the three.
 
-[The first governed call](#the-first-governed-call)'s ten runs of each build are committed
-whole: `first-call-static-musl.json` and `first-call-glibc.json`, in the same directory.
+[Long runs](#long-runs)' runs are committed whole: 0.6.0's and 0.5.0's from the session above,
+and 0.5.0's from the day they were committed, as that section lists.
+[The first governed call](#the-first-governed-call)'s ten runs of each build are too:
+`first-call-static-musl.json` and `first-call-glibc.json`.
 
-0.4.0's reports, from the VM its numbers came from, stay committed for the record:
-`0.4.0-glibc.json` and `0.4.0-static-musl.json`, and the fsync and WASM rows' first
+Earlier reports stay committed for the record: `release-build-static-musl.json`, the static
+gateway after 0.4.0's build changes; 0.4.0's, from the VM its numbers came from,
+`0.4.0-glibc.json` and `0.4.0-static-musl.json`; and the fsync and WASM rows' first
 measurements, `audit-fsync-and-wasm-glibc.json` and `audit-fsync-static-musl.json`.

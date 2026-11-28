@@ -114,6 +114,69 @@ async fn policy_allows_when_the_arg_does_not_match() {
     assert_eq!(resp.result.as_ref().unwrap()["isError"], json!(false));
 }
 
+/// D-07's shape: allow `echo` when `args.target` is a URL on `example.com`,
+/// then deny `echo` with any other target. The URL is judged as parsed.
+fn echo_only_example_com() -> PolicyRules {
+    let url = mcpdef_policy::UrlMatch::new(&["example.com".to_string()], None, None).unwrap();
+    let rule = |name: &str, effect: Effect, args: Vec<ArgMatch>| Rule {
+        name: name.into(),
+        effect,
+        agents: None,
+        servers: None,
+        tools: Some(vec!["echo".into()]),
+        uris: None,
+        prompts: None,
+        args,
+    };
+    PolicyRules::new(vec![
+        rule(
+            "echo-example-com",
+            Effect::Allow,
+            vec![ArgMatch {
+                path: "target".into(),
+                op: ArgOp::Url(url),
+            }],
+        ),
+        rule("echo-off-list", Effect::Deny, vec![]),
+    ])
+}
+
+#[tokio::test]
+async fn a_url_rule_admits_the_host_and_not_what_only_looks_like_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.log");
+    let gw = gw(&audit, echo_only_example_com()).await;
+
+    for ok in ["https://example.com/", "HTTPS://Example.COM./x?y=1"] {
+        let resp = gw.handle(echo(ok)).await.unwrap().unwrap();
+        assert_eq!(
+            resp.result.as_ref().unwrap()["isError"],
+            json!(false),
+            "{ok}"
+        );
+    }
+    for bad in [
+        "https://example.com.evil.test/",
+        "https://example.com@evil.test/",
+        "file:///etc/passwd",
+        "example.com",
+    ] {
+        let resp = gw.handle(echo(bad)).await.unwrap().unwrap();
+        assert_eq!(
+            resp.result.as_ref().unwrap()["isError"],
+            json!(true),
+            "{bad}"
+        );
+    }
+
+    drop(gw);
+    let denied = read_records(&audit)
+        .iter()
+        .filter(|r| r.rule.as_deref() == Some("echo-off-list"))
+        .count();
+    assert_eq!(denied, 4);
+}
+
 #[tokio::test]
 async fn no_policy_rules_is_a_passthrough() {
     let dir = tempfile::tempdir().unwrap();

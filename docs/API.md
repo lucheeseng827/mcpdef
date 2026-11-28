@@ -93,6 +93,20 @@ Request-processing order (each step can end the request):
    sent to it), each record carrying the client's address as `peer`:
    - a *request* → `200 OK`, `content-type: application/json`,
      `mcp-protocol-version: 2025-11-25`, body = the JSON-RPC response;
+   - or, for some requests, `200 OK` with `content-type: text/event-stream`:
+     an SSE stream, to be read as it comes rather than once it ends, each
+     event `event: message` with one JSON-RPC message as its `data`. A
+     2026-07-28 `subscriptions/listen` that is let in is answered so: its
+     stream stays open, carries a `:` comment after 15 s of quiet, and ends
+     with the request's completion result. One that is refused is answered
+     with one JSON object like any other request (`-32000` past
+     `max_subscriptions`, `-32602` for a filter that does not read), and one
+     whose `Accept` does not name `text/event-stream` is refused `406`. A
+     `tools/call` that has something to say before its answer, its progress,
+     is answered so when its client's `Accept` takes one, the answer last
+     ([WIRE.md](./WIRE.md#status)). So a client names both media types in
+     its `Accept`, as the revision has it, and reads each answer by its
+     `content-type`;
    - a *notification* → `202 Accepted`, no body;
    - an internal gateway/transport failure → `500` (`gateway error: …`).
 
@@ -107,10 +121,11 @@ $ curl -s -X POST http://127.0.0.1:7878/mcp \
 
 ### `GET /mcp`
 
-`405 Method Not Allowed` — MCPdef does not offer a server→client SSE stream in
-this phase (spec-allowed: "405 if the server does not offer one"). So an HTTP
-client is sent no `notifications/tools/list_changed`, and sees a change to the
-tools on its next `tools/list`.
+`405 Method Not Allowed` — MCPdef does not offer a standalone server→client
+SSE stream (spec-allowed: "405 if the server does not offer one"). So a
+2025-11-25 HTTP client is sent no `notifications/tools/list_changed`, and sees
+a change to the tools on its next `tools/list`. A 2026-07-28 client is told of
+changes on the stream its `subscriptions/listen` `POST` opens.
 
 ### `GET /.well-known/oauth-protected-resource`
 
@@ -142,7 +157,8 @@ token alone names):
 | `prompts/get` | Routed by name: to the server that listed it, else the first in config order whose `prompts` takes it. It is judged by the gates a `tools/call` meets, in their order: that server's allowlist (`prompt-not-allowed`), the `[[policy]]` rules (by `prompts` and `args`; the rule's name), RBAC for an authenticated caller (`prompt_grants`; `rbac`), and the rate limit (`rate-limited`). The request is sent upstream as the client wrote it, and what comes back is scanned (`injection`, `secret-exfil`). A denied get gets JSON-RPC error `-32602 MCPdef denied: <reason>`, the error for a prompt name the server does not know, and a scanned-out one `-32602 MCPdef blocked: <reason>`. An `InputRequiredResult` is passed back to a 2026-07-28 client that can answer it, and refused otherwise with `-32000 MCPdef denied: <reason>`, both audited under `input-required`. Every get is audited with the prompt's name in `tool`, allowed or denied. |
 | `completion/complete` | Routed by its `ref`: a `ref/prompt` as a `prompts/get` of that name is, a `ref/resource` to the server that listed the template, else the first whose `resource_templates` shows it. A prompt's completion meets a get's gates, its `context.arguments` being what the `[[policy]]` rules judge. A template's meets the template allowlist (`template-not-allowed`), the rules that name no kind, RBAC for an authenticated caller (a role granting any resource on that server; `rbac`), and the server's completions bucket (`rate-limited`). What comes back is scanned. A denied completion gets `-32602 MCPdef denied: <reason>`, a scanned-out one `-32602 MCPdef blocked: <reason>`, and one with no usable `ref` `-32602`. Every routed one is audited with the prompt's name in `tool` or the template in `uri`. |
 | notifications / stray responses | Absorbed; no reply (HTTP: `202`). Over stdio, `notifications/initialized` starts the `notifications/tools/list_changed` the client is sent. |
-| anything else (`logging/setLevel`, `tasks/*`, `subscriptions/listen`, …) | Refused: JSON-RPC error `-32601 MCPdef denied: method '<name>' is not one MCPdef serves: …`, audited as a deny under `method-not-found` with the method's name, kept to 128 bytes. Nothing is sent upstream. On the modern wire the reply is HTTP `404`, as the revision requires. |
+| `subscriptions/listen` | 2026-07-28 only. One that is let in is answered by its stream, which the transport carries: an SSE answer over HTTP, lines on stdout over stdio, that stays open and ends with the request's completion result ([WIRE.md](./WIRE.md#status)). One that is refused is answered at once with its error. Each stream open is audited as an allow under the server `(gateway)`, and each refusal as a deny: past `[gateway] max_subscriptions` (`-32000`, `subscriptions-full`), with a client key a reload took away as it came (`-32000`, `key-revoked`), with no `notifications` filter or one that does not read (`-32602`, `invalid-request`), or over HTTP with an `Accept` that cannot take the stream (`406`, `invalid-request`). A 2025-11-25 one is refused as below, and recorded as such: `method-not-found` under the server `(unrouted)`. |
+| anything else (`logging/setLevel`, `tasks/*`, …) | Refused: JSON-RPC error `-32601 MCPdef denied: method '<name>' is not one MCPdef serves: …`, audited as a deny under `method-not-found` with the method's name, kept to 128 bytes. Nothing is sent upstream. On the modern wire the reply is HTTP `404`, as the revision requires. |
 
 ### `tools/call` gate order
 
@@ -262,7 +278,7 @@ origin. See [CONFIG.md § `[gateway.admin]`](./CONFIG.md#gatewayadmin--the-admin
 | `GET /api/v1/inspect/config` | `{ mode, injection_phrases, secret_substrings }`: `[gateway.inspect]`, with how many secret substrings it has, never what they are. |
 | `GET /api/v1/inspect/findings` | What inspect found lately, newest first, the last 256: `[{ ts_unix_ms, category, rule, surface, server, target, outcome, matched }]`. `category` is `injection` or `secret`; `rule` the pack's rule; `surface` where it was found (`tool-description`, when a connection opens or its tools change, `tool-result`, `resource`, `prompt` or `completion`); `target` the tool, prompt or completion's target, or the resource's URI, masked as `url` is; `outcome` `blocked`, `redacted` or `warned`. A finding keeps no text it was found in: for an injection, `matched` is the words that matched, which are the attack; a secret's has none. Kept in memory: a restart starts the list again. |
 | `GET /api/v1/config` | Needs `console:admin`. The config file the gateway was started from, as it is on disk now, so a change no reload has applied yet shows here first: `{ path, text, redacted }`, `redacted` listing where a secret was masked as `***` (`/server/0/env/API_KEY`, say). Masked: each secret written in the file (listener and client keys, `[server.auth]` secrets, `[server.env]` values, a transform's `set` and `default` values, `[gateway.inspect] secret_substrings`), the credentials in its URLs, and anything anywhere in it, comments included, with a credential's shape. A value that says where a secret comes from (`{ env = … }`, `{ file = … }`, `{ exec = … }`) is kept: it is not the secret. A file that does not parse is `500`, saying at which line and nothing of it. |
-| `POST /api/v1/config/validate` | Needs `console:admin`. `{ text }`, a config, parsed and checked as `mcpdef validate` checks one, never applied: `{ valid, problems }`. Nothing the config names is read or run, no file and no command, so the warnings `mcpdef validate` prints about files (a key others can read) are not among the problems. |
+| `POST /api/v1/config/validate` | Needs `console:admin`. `{ text }`, a config, parsed and checked as `mcpdef validate` checks one, never applied: `{ valid, problems }`. Nothing the config names is read or run, no file and no command, so the warnings `mcpdef validate` prints about files (a key others can read) are not among the problems. Nor is anything read from the gateway's environment: `${VAR}` in a value is checked as the text it is, so a field that wants an address or a URL reports `${PORT}` as one it cannot read, where `mcpdef validate` with the variable set accepts it. |
 | `GET /api/v1/tls` | Each listener's TLS as the config sets it: `{ mcp, admin, local_ca, upstreams }`, a listener as `{ mode, hostnames, certificate, client_auth: { mode, identity, trust_domains, ca, crl } }` (`admin` is `null` when the admin listener is off), each certificate as `{ path, subject, names, issuer, not_after, sha256 }` (or `{ path, error }`), read from the file the config names, or for `self-signed` the one in `state_dir`; `local_ca` is the local CA's certificate, when there is one; and `upstreams` each HTTPS upstream's `tls` as `/api/v1/servers` shows it, once its connection has opened. |
 | `GET /api/v1/credentials` | How the credentials MCPdef sends each upstream with `[server.auth]` fare: `[{ server, kind, credential, auth_failures }]`, `credential` as `/api/v1/servers` shows it. Never the secret. |
 | `GET /api/v1/clients/{client}/snippet` | What `mcpdef connect <client>` prints for this gateway: `{ client, name, url, text, report }`, `text` the entry in the client's own format. `client` is one of `claude-code`, `claude-desktop`, `cursor`, `vscode`, `codex` and `generic`; another is `404`. `?name=` names the entry (`mcpdef`), and `?token_env=` the variable a client that sends its own bearer token reads it from. `422` when the entry cannot be made as asked: a `?token_env=` for Claude Desktop, whose `mcpdef bridge` entry reads its token from a file. |

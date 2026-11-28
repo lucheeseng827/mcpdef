@@ -181,13 +181,6 @@ impl Gateway {
                     attrs,
                 )
                 .await;
-                if era == WireModel::Modern {
-                    if let Some(result) = resp.result.as_mut().and_then(Value::as_object_mut) {
-                        result
-                            .entry("resultType")
-                            .or_insert_with(|| Value::from("complete"));
-                    }
-                }
                 resp
             }
             Err(dec) => {

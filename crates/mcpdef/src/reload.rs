@@ -26,7 +26,7 @@
 use crate::bundle::{self, Bundle};
 use crate::config::{Config, GatewayConfig};
 use crate::connect::supervised;
-use crate::gateway::{Gateway, Planned, Reconfig, Reconfigured};
+use crate::gateway::{Gateway, InputSettings, Planned, Reconfig, Reconfigured};
 use crate::redact::redact_urls;
 use crate::tls::{Built, ListenerTls};
 use mcpdef_audit::receipt::Keys;
@@ -480,8 +480,11 @@ impl Reloader {
             self.raise(&config, bundle).await.map_err(invalid)?;
         }
         let report = self.gateway.reconfigure(reconfig).await;
-        // The client keys too: one removed opens nothing from now on.
+        // The client keys too: one removed opens nothing from now on, and the
+        // listen streams it opened end.
         self.gateway.set_keys(config.issued_keys());
+        self.gateway
+            .set_max_subscriptions(config.gateway.max_subscriptions());
         self.install_tls(built);
         if let Some(f) = &self.on_applied {
             f(&config);
@@ -581,12 +584,17 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// holding the lock an apply holds.
 fn read(path: &Path, profile: Option<&str>, lock: Option<(&Lock, &Path)>) -> Read {
     let Some((lock, state_dir)) = lock else {
-        return parse(path, &std::fs::read(path), profile);
+        // A config from standard input is read once; a reload applies that
+        // text again, which still picks up the files it names.
+        let text = crate::config::read_text(path)
+            .map(String::into_bytes)
+            .map_err(std::io::Error::other);
+        return parse(path, &text, profile, false);
     };
     bundle::holding(path, || {
         // The config first: an apply writes it last.
         let text = std::fs::read(path);
-        let mut read = parse(path, &text, profile);
+        let mut read = parse(path, &text, profile, true);
         if let Ok(text) = &text {
             read.bundle = Some(lock.check(path, text, state_dir));
         }
@@ -595,15 +603,19 @@ fn read(path: &Path, profile: Option<&str>, lock: Option<(&Lock, &Path)>) -> Rea
 }
 
 /// The config at `path`, read as `text`, parsed with `profile` on top and
-/// checked.
-fn parse(path: &Path, text: &std::io::Result<Vec<u8>>, profile: Option<&str>) -> Read {
+/// checked. One `held` to a signed bundle is parsed as signed, never expanded.
+fn parse(path: &Path, text: &std::io::Result<Vec<u8>>, profile: Option<&str>, held: bool) -> Read {
     let parsed = match text {
         Err(e) => Err(format!("reading {}: {e}", path.display())),
         Ok(bytes) => std::str::from_utf8(bytes)
             .map_err(|e| e.to_string())
             // A parse error quotes the line at fault, which may hold a URL.
             .and_then(|text| {
-                Config::parse(text).map_err(|e| redact_urls(&format!("{e:#}")).into_owned())
+                let parsed = match held {
+                    true => Config::parse_held(text),
+                    false => Config::parse(text),
+                };
+                parsed.map_err(|e| redact_urls(&format!("{e:#}")).into_owned())
             })
             .map_err(|e| format!("parsing {}: {e}", path.display())),
     };
@@ -781,6 +793,10 @@ fn plan(old: &Applied, new: &Config, snapshot: &Snapshot) -> Result<Reconfig, St
         pins,
         pin_accept: b.pin_accept.severity(),
         tool_prefixes: new.tool_prefixes(),
+        input: Some(InputSettings {
+            capabilities: b.input_capabilities(),
+            timeout: b.input_timeout(),
+        }),
         upstreams,
     })
 }

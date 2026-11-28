@@ -135,9 +135,12 @@ async fn upstream_timeout_fails_a_wedged_call_instead_of_hanging() {
     let (client, server) = duplex_pair();
     tokio::spawn(silent_upstream(Box::new(server)));
 
-    let mut gw = Gateway::new(allow_echo(), ledger, "agent:test")
-        .with_upstream_timeout(Some(Duration::from_millis(50)));
+    // The timeout is set once the upstream is in place. It also bounds an
+    // opening, and 50 ms is this call's budget, not the handshake's on a
+    // loaded runner.
+    let mut gw = Gateway::new(allow_echo(), ledger, "agent:test");
     gw.add_upstream("mock", Box::new(client)).await.unwrap();
+    let gw = gw.with_upstream_timeout(Some(Duration::from_millis(50)));
 
     // The call must return (not hang) with a timeout error, well under a watchdog.
     let resp = tokio::time::timeout(

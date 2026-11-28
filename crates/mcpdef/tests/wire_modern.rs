@@ -322,7 +322,11 @@ async fn server_discover_reports_the_revisions_this_listener_serves() {
         // without promising a lifetime the gateway's tool surface could outlive.
         assert_eq!(result["ttlMs"], 0, "mode {mode:?}: {v}");
         assert_eq!(result["cacheScope"], "private", "mode {mode:?}: {v}");
-        assert_eq!(result["capabilities"]["tools"], json!({}));
+        // Word of a change to the tools goes on a `subscriptions/listen` stream.
+        assert_eq!(
+            result["capabilities"]["tools"],
+            json!({ "listChanged": true })
+        );
         assert_eq!(result["_meta"][meta_key::SERVER_INFO]["name"], "mcpdef");
         assert!(
             result["instructions"]
@@ -443,4 +447,51 @@ async fn a_method_mcpdef_does_not_serve_is_404_on_the_modern_wire_and_200_on_the
     let (status, body) = post_modern(&url, &modern_request(9, "completion/complete"), None).await;
     assert_eq!(status, 200);
     assert_eq!(body["error"]["code"], -32602);
+}
+
+/// Every result a 2026-07-28 client gets says what it is, as the revision
+/// requires of each: the upstream's answer, which the mock, a 2025-11-25
+/// server, gives without one; a denial the gateway writes itself; a `ping`.
+/// A legacy client's results carry nothing 2025-11-25 does not define.
+#[tokio::test]
+async fn every_result_a_modern_client_gets_says_what_it_is() {
+    let (url, _dir) = start(WireMode::Dual).await;
+
+    let (_, relayed) = post_modern(&url, &modern_call(1, "echo"), None).await;
+    assert_eq!(relayed["result"]["isError"], false, "got: {relayed}");
+    assert_eq!(
+        relayed["result"]["resultType"], "complete",
+        "got: {relayed}"
+    );
+    let (_, denied) = post_modern(&url, &modern_call(2, "rm_rf"), None).await;
+    assert_eq!(denied["result"]["isError"], true, "got: {denied}");
+    assert_eq!(denied["result"]["resultType"], "complete", "got: {denied}");
+    let (_, pong) = post_modern(&url, &modern_request(3, "ping"), None).await;
+    assert_eq!(
+        pong["result"],
+        json!({ "resultType": "complete" }),
+        "got: {pong}"
+    );
+
+    for (id, method, params) in [
+        (
+            4,
+            "tools/call",
+            json!({ "name": "echo", "arguments": { "msg": "hi" } }),
+        ),
+        (5, "tools/call", json!({ "name": "rm_rf", "arguments": {} })),
+        (6, "ping", json!({})),
+    ] {
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let resp = client()
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert!(v["result"].is_object(), "{method}: {v}");
+        assert!(v["result"].get("resultType").is_none(), "{method}: {v}");
+    }
 }

@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use mcpdef_core::wire::{error_code, SPEC_2026_07_28};
 use mcpdef_core::{method, Message};
 use mcpdef_secrets::{ExposeSecret, SecretString};
+use reqwest::header::HeaderMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -37,7 +38,10 @@ pub use self::http::{
     fetch_dated, fetch_text, get_bearer, post_form, post_json, Dated, HttpClient, HttpKind,
     ParamHeaders, Posted, Replied, RequestAuth,
 };
-pub use self::mux::{CallError, DownWatch, HandleOptions, UpstreamHandle, DEFAULT_MAX_INFLIGHT};
+pub use self::mux::{
+    Acknowledged, Along, Asking, Asks, CallError, DownWatch, HandleOptions, Hearing, Listen,
+    ListenEnd, UpstreamHandle, DEFAULT_MAX_INFLIGHT,
+};
 pub use self::oauth::{ClientAuth, ClientCredentials, TokenAuth};
 pub use self::pin::{presented_certificate, Pin, PresentedCertificate};
 pub use self::tls::{
@@ -50,11 +54,13 @@ pub use self::tls::{
 ///
 /// A 2025-11-25 server asks its client for things with requests of its own
 /// (`elicitation/create`, `sampling/createMessage`, `roots/list`) and waits
-/// for the answer. MCPdef does not pass them on to its clients, so it answers
-/// each at once with `-32601`, saying so. Left unanswered, the server would
-/// hold the call it was making until `upstream_timeout_ms`, or for good. A
-/// `ping` it answers itself. A 2026-07-28 server asks in its result instead,
-/// and that is passed on.
+/// for the answer. A connection whose handle has nothing to ask them of
+/// ([`UpstreamHandle::ask_with`]) answers each at once with `-32601`, saying
+/// so: one `mcpdef pin` opens, say. The gateway sets what answers them on
+/// every connection it opens, and relays them or refuses them itself. Left
+/// unanswered, the server would hold the call it was making until
+/// `upstream_timeout_ms`, or for good. A `ping` it answers itself. A
+/// 2026-07-28 server asks in its result instead, and that is passed on.
 pub(crate) fn answer_request(request: &Message) -> Option<Message> {
     if !request.is_request() {
         return None;
@@ -73,6 +79,55 @@ pub(crate) fn answer_request(request: &Message) -> Option<Message> {
             ),
         )
     })
+}
+
+/// A transport while its server opens, before an [`UpstreamHandle`] takes it
+/// over: each request the server sends its client as it is read, a
+/// `roots/list` once it is told its client is initialized, say, is answered
+/// at once, with `asks`, as one sent once it serves would be, or, with none,
+/// and for a `ping`, as [`answer_request`] says. Read past unanswered, it
+/// would hold the server, and so the opening, until the opening's bound.
+///
+/// A transport that reads what its server says while it sends, as Streamable
+/// HTTP does, answers them itself, given `asks` ([`Transport::ask_with`]);
+/// none reach this.
+pub struct Answering<'t> {
+    transport: &'t mut dyn Transport,
+    asks: Option<Asks>,
+}
+
+impl<'t> Answering<'t> {
+    /// `transport` while its server opens, answering what it asks with
+    /// `asks`.
+    pub fn new(transport: &'t mut dyn Transport, asks: Option<Asks>) -> Self {
+        Answering { transport, asks }
+    }
+}
+
+#[async_trait]
+impl Transport for Answering<'_> {
+    async fn send(&mut self, msg: Message) -> Result<(), TransportError> {
+        self.transport.send(msg).await
+    }
+
+    async fn recv(&mut self) -> Result<Option<Message>, TransportError> {
+        loop {
+            let Some(message) = self.transport.recv().await? else {
+                return Ok(None);
+            };
+            if !message.is_request() {
+                return Ok(Some(message));
+            }
+            let answer = match &self.asks {
+                Some(asks) if message.method() != Some(method::PING) => asks(message).await,
+                _ => match answer_request(&message) {
+                    Some(answer) => answer,
+                    None => continue,
+                },
+            };
+            self.transport.send(answer).await?;
+        }
+    }
 }
 
 /// Tell the operator that `upstream` asked its client for something MCPdef
@@ -168,6 +223,15 @@ pub trait Transport: Send {
         false
     }
 
+    /// Answer each request the server sends its client with `asks` while the
+    /// transport opens, before an [`UpstreamHandle`] takes it over and sets
+    /// its own ([`UpstreamHandle::ask_with`]). Only a transport that reads
+    /// what its server says while it sends, as Streamable HTTP does, takes
+    /// it. Over a pipe, the one opening it reads each request, and answers it.
+    fn ask_with(&mut self, asks: crate::Asks) {
+        let _ = asks;
+    }
+
     /// The side of this transport that takes concurrent requests, if it has one.
     ///
     /// [`UpstreamHandle::spawn`] asks once the transport is open. If one comes
@@ -215,13 +279,101 @@ pub trait Exchange: Send + Sync {
     /// Send one request, and return what came back for it, in order: its reply,
     /// and any notifications the peer sent along the way.
     ///
-    /// A request the peer sends along the way is answered here, as
-    /// [`answer_request`] says, while the peer waits for the answer, and is
-    /// returned with the rest.
+    /// A request the peer sends along the way is answered while the peer
+    /// waits for the answer: by what answers them
+    /// ([`ask_with`](Self::ask_with)), off the stream it came on, which goes
+    /// on being read; otherwise here, as [`answer_request`] says, and returned
+    /// with the rest.
     ///
     /// Must be cancel-safe: a caller that times out drops the future, and any
-    /// other call in flight must be unaffected.
+    /// other call in flight must be unaffected. A request the peer sent along
+    /// the way, being answered off its stream, is not given up with it: its
+    /// answer still goes to the peer. Until it does, the handle's calls do not
+    /// count the time against their timeouts, every one of them (D4), so what
+    /// answers them ends in a bounded time.
     async fn exchange(&self, request: &Message) -> Result<Vec<Message>, TransportError>;
+
+    /// [`exchange`](Self::exchange), sending `params` too: `Mcp-Param-{Name}`
+    /// headers a client sent that no annotation of its tool names, which a
+    /// 2026-07-28 request carries on as they came. A peer with no headers to
+    /// put them in, or a request of another era, sends none.
+    async fn exchange_forwarding(
+        &self,
+        request: &Message,
+        params: &HeaderMap,
+    ) -> Result<Vec<Message>, TransportError> {
+        let _ = params;
+        self.exchange(request).await
+    }
+
+    /// [`exchange_forwarding`](Self::exchange_forwarding), handing each
+    /// notification the peer sends on to `along` instead of returning it with
+    /// the rest. A peer that streams its answer hands each one on as it reads
+    /// it, so a call's progress reaches whoever waits on the call while the
+    /// call runs. One that reads the whole answer first hands them on then, in
+    /// order.
+    async fn exchange_along(
+        &self,
+        request: &Message,
+        params: &HeaderMap,
+        along: &(dyn Fn(Message) + Send + Sync),
+    ) -> Result<Vec<Message>, TransportError> {
+        let answer = self.exchange_forwarding(request, params).await?;
+        let (notes, rest): (Vec<_>, Vec<_>) =
+            answer.into_iter().partition(Message::is_notification);
+        notes.into_iter().for_each(along);
+        Ok(rest)
+    }
+
+    /// [`exchange_along`](Self::exchange_along), answering a request the
+    /// peer sends along the way with `asks`, this request's own, rather than
+    /// with what answers them for the connection
+    /// ([`UpstreamHandle::call_asking`](crate::UpstreamHandle::call_asking)).
+    /// A peer that sends its requests on no request's stream ignores it.
+    async fn exchange_asking(
+        &self,
+        request: &Message,
+        params: &HeaderMap,
+        along: &(dyn Fn(Message) + Send + Sync),
+        asks: Option<&crate::Asks>,
+    ) -> Result<Vec<Message>, TransportError> {
+        let _ = asks;
+        self.exchange_along(request, params, along).await
+    }
+
+    /// Open the stream a 2025-11-25 Streamable-HTTP peer sends unasked
+    /// messages on, the standalone `GET` of its endpoint, and read it until
+    /// it ends: `opened` once it is open, each notification on it handed to
+    /// `along` as it is read, and each request on it answered as one in an
+    /// answer to [`exchange`](Self::exchange) is. A peer with no such stream
+    /// says so at once.
+    async fn listen(
+        &self,
+        along: &(dyn Fn(Message) + Send + Sync),
+        opened: &(dyn Fn() + Send + Sync),
+    ) -> Result<Listened, TransportError> {
+        let _ = (along, opened);
+        Ok(Listened::NotOffered)
+    }
+
+    /// Answer each request the peer sends its client with `asks` from now on,
+    /// rather than as [`answer_request`] says, in place of any set before
+    /// ([`UpstreamHandle::ask_with`](crate::UpstreamHandle::ask_with)). A
+    /// peer that sends none has nothing to answer, and ignores it.
+    fn ask_with(&self, asks: crate::Asks) {
+        let _ = asks;
+    }
+}
+
+/// How a stream a peer sends unasked messages on came to an end
+/// ([`Exchange::listen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listened {
+    /// The peer offers no such stream: a `405` to the `GET`, or a transport
+    /// that has none.
+    NotOffered,
+    /// The stream ended, as a peer may end one at any time.
+    Ended,
 }
 
 /// An upstream MCP server spoken to over stdio: newline-delimited UTF-8 JSON-RPC

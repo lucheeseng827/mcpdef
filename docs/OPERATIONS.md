@@ -25,7 +25,7 @@ MCPdef is one binary + one TOML file. No database, no sidecars.
   certificate in files or one a local CA of MCPdef's own issues: see
   [Serving HTTPS](#serving-https).
 - **Readiness signal:** one stderr line —
-  `mcpdef 0.5.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878`
+  `mcpdef 0.6.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878`
   (plus `· ⚠ N down, retrying: '<id>', …`, `· profile <p>`,
   `· ⚠ N rug-pulled tool(s) denied`, `· oauth on · N role(s)` when applicable;
   `mtls on`, `keys on`, or the methods joined by `or` or `and`
@@ -47,6 +47,10 @@ MCPdef is one binary + one TOML file. No database, no sidecars.
     refuses the lock, as a network share without locking can, stops the
     start: keep it on a local disk. 0.4.0 still verifies a ledger 0.5.0
     wrote.
+  - **0.6.0 changes nothing on disk.** Its ledger records carry new `rule`
+    values, `cancelled` and `input-required`, and record each
+    `subscriptions/listen`, in the same format, so 0.5.0 still verifies a
+    ledger 0.6.0 wrote, and either can go on writing it after the other.
   - **The pin store goes one way:** from 0.5.0, each pin it writes keeps the
     definition beside its hash, as a table, and a release before 0.5.0 reads a
     hash alone, so it does not load the store. To go back to one, put back
@@ -373,7 +377,7 @@ tools = ["list_*", "get_*"]
 
 ```text
 $ mcpdef filter --config mcpdef.toml
-mcpdef 0.5.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
+mcpdef 0.6.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
 ```
 
 The filter reads its config once, as it starts: a new config takes a
@@ -635,16 +639,22 @@ startup takes about as long as the slowest.
 - Without `upstream_timeout_ms` nothing bounds an opening: an upstream that
   accepts the connection and never answers holds up startup, and later its
   restart, for as long as that lasts. Set it to bound both.
-- A client that listed tools before an upstream came up is told over stdio,
-  with `notifications/tools/list_changed`. Over HTTP it sees that upstream's
-  tools on its next `tools/list`.
+- A client that listed tools before an upstream came up is told of its
+  tools as [When an upstream's tools change](#when-an-upstreams-tools-change)
+  says for its revision and transport: a 2026-07-28 client on the stream it
+  opened with `subscriptions/listen`, a 2025-11-25 stdio client with
+  `notifications/tools/list_changed`, and a 2025-11-25 HTTP client on its
+  next `tools/list`.
 
 ## When an upstream's tools change
 
 An upstream that sends `notifications/tools/list_changed` has its tools listed
 again, without a restart. MCPdef hears it from a stdio server, on a 2024-11-05
-SSE bridge's stream, and in a Streamable HTTP server's answer to a request, but
-not on a stream of the server's own ([WIRE.md](./WIRE.md#status)).
+SSE bridge's stream, and in a Streamable HTTP server's answer to a request. It
+also hears it on a stream of the server's own, when the server declares
+`listChanged` as it opens: a 2025-11-25 Streamable HTTP server's standalone
+`GET` stream, and a 2026-07-28 server's `subscriptions/listen`, over HTTP or
+stdio ([WIRE.md](./WIRE.md#status)).
 
 - **Once a burst ends.** MCPdef waits for the word to stop for 100 ms, and at
   most 1 s after it began, then lists the tools once.
@@ -687,11 +697,87 @@ not on a stream of the server's own ([WIRE.md](./WIRE.md#status)).
   their pins. `latency_ms` is how long the re-list took. `decision` is `allow`,
   or `deny` with `rule = "rug-pull"` when a tool drifted. A re-list that finds
   the same tools records nothing.
-- **Clients:** a stdio client is sent `notifications/tools/list_changed`. An
-  HTTP client, or a 2026-07-28 one, sees the change on its next `tools/list`.
-- An upstream that changes its tools without saying so, or says so only where
-  MCPdef does not hear it, is listed again when it next opens: restart it, or
-  let a reload that changes its settings reconnect it.
+- **Clients:**
+  - a 2026-07-28 client, over HTTP or stdio, is told on the stream it opens
+    with `subscriptions/listen`, when it asks for `toolsListChanged`
+    ([WIRE.md](./WIRE.md#status)). One that opens none sees the change on its
+    next `tools/list`;
+  - a 2025-11-25 stdio client is sent `notifications/tools/list_changed` once
+    it has said it is initialized;
+  - a 2025-11-25 HTTP client sees the change on its next `tools/list`.
+- An upstream that says so only on a stream of its own, a 2025-11-25 server's
+  `GET` stream or a 2026-07-28 server's `subscriptions/listen`, is heard there
+  ([WIRE.md](./WIRE.md#status)). While that stream is closed it is not heard,
+  so the tools are listed again each time it opens. Its log lines:
+  - `mcpdef: upstream '<s>': its own stream failed (<why>); opening it again in
+    4s`, or `was refused (<code>: <why>)`, or `ended at once`: it is opened
+    again after that wait, which doubles to a minute. One that was open at
+    least 5 s is opened again at once, and not logged;
+  - `mcpdef: upstream '<s>' says its lists change, but it does not serve
+    subscriptions/listen (<why>): what it says of them is heard only in its
+    answers`: a 2026-07-28 server that declares `listChanged` and refuses the
+    listen with `-32601`. It is not asked again on that connection.
+  - None for a 2025-11-25 server that answers the `GET` with `405`: it offers
+    no such stream, and is not asked again on that connection. Its word in its
+    answers is still heard.
+- An upstream that changes its tools without saying so is listed again when it
+  next opens: restart it, or let a reload that changes its settings reconnect
+  it.
+
+## When a client listens for a resource
+
+A 2026-07-28 client's `subscriptions/listen` may name resources in
+`resourceSubscriptions` ([WIRE.md](./WIRE.md#status)). What to look for:
+
+- **The acknowledgement** names the resources MCPdef honours.
+  - One left out with a record was refused by the read rules. Look for a
+    `subscriptions/listen` record with its URI, under its server, and the
+    rule that refused it. The record keeps at most 2048 bytes of the URI.
+  - One left out with no record is on a server that does not tell of a
+    resource changing: one without `capabilities.resources.subscribe`. Or
+    the listen named it already, in another spelling: the acknowledgement
+    names it as first spelled.
+- **`server/discover`** offers `resources.subscribe` while some server whose
+  allowlist shows resources tells of one changing. A client that asked while
+  none did, as that server restarted, was not offered it.
+- **Upstream,** each resource is subscribed once, however many streams hold
+  it. On a 2025-11-25 server, each subscribe or unsubscribe is a call, one at
+  a time on each server, and holds one of its `max_inflight` places while it
+  waits. A 2026-07-28 server is asked on one `subscriptions/listen` of
+  MCPdef's own, naming each resource held there, which holds no place and
+  has no timeout. The log lines, each with at most 2048 bytes of a URI:
+  - `mcpdef: upstream '<s>': resources/subscribe for '<uri>' failed (<why>);
+    asking again in 1s`: the server refused it, or did not answer within
+    `upstream_timeout_ms` (30 s if unset). It is asked again after that wait,
+    which doubles to a minute, and the resource stays held meanwhile. Once
+    it is subscribed, each stream that holds it is told it may have changed.
+    When the server did not answer, those not yet asked wait for the same
+    time, with no line of their own: a server that answers nothing costs a
+    timeout a round, not one for each resource.
+  - `mcpdef: upstream '<s>': resources/unsubscribe for '<uri>' failed
+    (<why>)`: the last stream let go of it and the server did not take the
+    unsubscribe. It is not asked again on that connection. When the server
+    did not answer, the rest wait for the next round too.
+  - `mcpdef: upstream '<s>': its resource listen <why>; opening it again in
+    1s`: a 2026-07-28 server ended or refused MCPdef's listen, or it broke.
+    It is opened again after that wait, which doubles to a minute. A listen
+    that lasted 5 s is opened again at once, with no line. Once a listen
+    honours them again, each stream that holds one of its resources is told
+    it may have changed.
+  - `mcpdef: upstream '<s>': its resource listen left out '<uri>' (and N
+    more); asking again in 1s`: the server's acknowledgement did not honour
+    it. A new listen asks for it after that wait, and the one before stays
+    open until the new one is acknowledged.
+  - `mcpdef: upstream '<s>' says it tells of a resource changing, but it does
+    not serve subscriptions/listen (<message>)`: it answered `-32601`. The
+    resources held there go unheard until its next connection.
+- **A change a stream is not told of:**
+  - its caller may no longer read the resource: a reload took it from their
+    role, or moved it to another server;
+  - or the server tells of a change only on a stream MCPdef does not hold
+    open: a 2025-11-25 HTTP server that answers the `GET` with `405`.
+
+  A client that opens its stream again holds the resource anew.
 
 ## When a tool drifts from its pin
 
@@ -807,9 +893,13 @@ A file watcher would miss that.
   30 s, and looks again when the content changes.
 - **What applies**, as one step for every call that starts after it: the
   allowlists, denies and profiles, `[[policy]]` rules, `[[role]]`s,
-  `upstream_timeout_ms`, `[gateway.inspect]`, `[gateway.egress]`,
-  `[gateway.rate_limit]` (changed limits start with full buckets) and the pin
-  store. The upstreams are matched by `id`:
+  `upstream_timeout_ms`, `input_capabilities` and `input_timeout_ms`,
+  `[gateway.inspect]`, `[gateway.egress]`, `[gateway.rate_limit]` (changed
+  limits start with full buckets) and the pin store. `input_capabilities`
+  and the scanner change together, once what the reload opens has opened, so
+  that no request is judged by one without the other. A server the reload
+  opens is told the new `input_capabilities`; a 2025-11-25 server already
+  connected keeps what it was told as it opened. The upstreams are matched by `id`:
   - **added**: it opens before the new config takes effect, so its tools are
     there as soon as the config is. One that does not open starts down and is
     retried, as at startup;
@@ -873,6 +963,25 @@ A file watcher would miss that.
 - A `jwks_uri` refresh goes out with the reloaded `[gateway.egress]` and
   `[gateway.upstream_tls]`, reading the files the latter names afresh.
 - On Windows there is no `SIGHUP`; `watch_config` is the only trigger.
+
+## Stopping
+
+`SIGTERM`, which `docker stop`, systemd and Kubernetes send, or `SIGINT`
+(Ctrl-C) stops MCPdef in order:
+
+- each `subscriptions/listen` stream is ended with its completion result;
+- the HTTP listener takes no new connection, and over stdio nothing more is
+  read: a request the client sent and MCPdef had not read is not answered;
+- what is in flight on the MCP listener, or over stdio, has 5 s to finish
+  and be recorded. MCPdef exits once it has, or once the 5 s are up, even
+  while a stdio client keeps its input open or does not read its output: a
+  write that cannot finish is given a second more, and left. A request the
+  admin listener is answering is not waited for.
+- A second signal ends it at once. Send it after `mcpdef: stopping` is on
+  stderr: two sent together can be heard as one.
+
+A client whose stream ended opens it again once MCPdef is back, and lists
+again: the revision holds no subscription across a reconnection.
 
 ## Serving HTTPS
 
@@ -1166,7 +1275,6 @@ every upstream in one report, and names many of the causes below.
 | `MCPdef denied: global/tool rate limit exceeded … — retry shortly` | Token bucket empty (`[gateway.rate_limit]`) | Retry with backoff; raise `*_per_sec`/`*_burst` if the budget is undersized. |
 | `MCPdef denied: tool '<t>' on '<s>' asked for input, which MCPdef passes on only to a 2026-07-28 client` | A 2026-07-28 server asked the client for something first (an elicitation, a sampling, its roots), in an `InputRequiredResult`, and the client speaks 2025-11-25, which cannot read one. Audited under `input-required`. A read or a prompt get says the same, as JSON-RPC error `-32000` | Use a 2026-07-28 client, or a way to call the tool that needs no input. See [WIRE.md](./WIRE.md#status). |
 | `MCPdef denied: tool '<t>' on '<s>' asked for input the client cannot give: <why>` | The server asked for something the client did not declare it can answer (a sampling from a client that declared only `elicitation`, an elicitation in URL mode from one that did not declare `elicitation.url`), or its interim result breaks the revision's rules. Audited under `input-required` | Declare the capability in the client, if it can answer that. A server that asks for what was not declared, or sends a malformed result, is at fault: report it to its maintainers. |
-| stderr: `mcpdef: upstream '<s>' asked its client for `<m>`, which MCPdef does not relay; it was refused` | A 2025-11-25 server sent its client a request of its own (`elicitation/create`, `sampling/createMessage`, `roots/list`). MCPdef answered it with `-32601`, and the server's call goes on with that answer | Expected. Through MCPdef, a server can ask for input only on the 2026-07-28 wire: set its `spec = "2026-07-28"` if it speaks that revision. |
 | `-32601 MCPdef denied: method '<m>' is not one MCPdef serves: …` (HTTP `404` on the modern wire) | The client sent a method MCPdef neither answers nor routes, such as `logging/setLevel` or `tasks/get`. Until 0.4 such a request went to the first server, ungoverned | Deliberate: MCPdef fails closed. The ledger's `method-not-found` records name each method and who sent it. A client that must have one has to reach that server some other way. |
 | `MCPdef error: upstream '<s>' did not respond to '<t>' within <n>ms` | `upstream_timeout_ms` fired; upstream wedged or slow. The time counts waiting for a slot under `[[server]] max_inflight` too | Check the upstream process/endpoint; raise the timeout for legitimately slow tools, or `max_inflight` if calls queue behind each other. |
 | `MCPdef error: upstream '<s>' is down (<why>); MCPdef is restarting it — retry shortly` | The upstream did not start, or went down: its process exited, its stream or session ended, or 5 calls in a row to it failed. Audited as `upstream-down`; calls to other upstreams carry on | Retry: MCPdef restarts it with backoff. If it stays down, the log's `did not start: …` lines and `GET /api/v1/servers` say why. |
@@ -1190,10 +1298,16 @@ every upstream in one report, and names many of the causes below.
 | stderr: `mcpdef: config reload refused (<trigger>), invalid-config: strict: <warning>; still serving sha256:…` | The config sets `[gateway] strict = true`, and the gateway would warn about it: a secret written in it, a secret file others can read, `insecure_skip_verify`, credentials in the clear | Fix what the warning names, then reload again. `mcpdef validate --config …` lists every one. |
 | stderr: `mcpdef: config reload refused (<trigger>), restart-required: <setting> changed; still serving sha256:…` | The config changes a setting that only a restart applies | Restart to apply the whole config, or undo that setting to reload the rest. |
 | stderr: `mcpdef: upstream '<s>': its new settings did not start: <why>; it keeps its old connection; next attempt in <n>s` | A reload changed how `<s>` is reached, and it does not start that way | Fix the settings and reload. `<s>` serves on its old connection meanwhile. |
+| stderr: ``mcpdef: upstream '<s>' asked its client for `<method>`; refused: <why>`` | A 2025-11-25 server sent its client an elicitation, a sampling or a `roots/list` that MCPdef does not relay: `[gateway] input_capabilities` does not name it, the client did not declare it, no client can be asked for it, or 16 already wait on a client. A 2025-11-25 client on stdio can be asked once initialized; a 2026-07-28 client only for its own `tools/call` (`it came for no call whose 2026-07-28 client can be asked`). The server was answered `-32601` (`-32603` past the 16), and the ledger holds a deny under `input-required` | Name the capability in `input_capabilities` if the client should be asked; a server that checks what its client declared then asks. For a 2026-07-28 client, a request is its call's only if the call declares the capability, and, over stdio, while no other call is in flight on that server and none given up on may still run there: give such a server its own connection per client, or call it one call at a time. Otherwise nothing: the server goes on without it. |
+| `-32602 MCPdef denied: the retry of tool '<t>' on '<s>' is refused: <why>` | A 2026-07-28 client asked again with a `requestState` MCPdef gave it, and the state is not good for this retry: not one MCPdef gave (altered, or from before a restart, or from another replica), expired (`input_timeout_ms`), given to another caller, for another tool or other arguments, or already used. The ledger holds a deny under `input-required` | A client should ask again once, at once, with the state as it was given and the call as it first sent it. Past the deadline, or after a restart, call the tool again. With several replicas, route a client's retry to the replica it first reached ([DEPLOY.md](./DEPLOY.md)). |
+| stderr: ``mcpdef: upstream '<s>' asked its client for `<method>` in a call to '<t>', and the client did not ask again within <n> ms (`input_timeout_ms`)`` | A 2026-07-28 client was asked for input in an `InputRequiredResult` and did not retry in time. The server was answered `-32603`; the call ran on to its end, unheard | Raise `[gateway] input_timeout_ms` if people need longer. |
+| stderr: ``mcpdef: upstream '<s>' asked its client for `<method>`, and the client did not answer within <n> ms (`input_timeout_ms`)`` | A request relayed to the client was not answered in time: no one answered the elicitation, say. The server was answered `-32603`, and the client sent `notifications/cancelled` | Raise `[gateway] input_timeout_ms` if people need longer. |
+| stderr: ``mcpdef: upstream '<s>' asked its client for `<method>`, and the client went away before it answered`` | The stdio client's input ended while a request waited on it. The server was answered `-32603` | Nothing: the session is over. |
+| stderr: `mcpdef: dropping a response from the client that answers no request MCPdef still waits on` | The stdio client answered a request relayed to it after it was given up on (`input_timeout_ms`, or the server cancelled it), or answered one MCPdef never sent | Harmless. Raise `input_timeout_ms` if answers come just too late. |
 | stderr: `mcpdef: upstream '<s>': dropping a message that is not JSON-RPC` | A stdio upstream wrote something other than JSON-RPC to stdout (often a log line) | Harmless to other calls; point the server's logging at stderr. A reply lost this way ends in `upstream_timeout_ms`. |
 | HTTP `401` + `WWW-Authenticate: Bearer resource_metadata=…` | Auth on and the bearer is missing/invalid (bad signature, wrong `aud`/`iss`, expired, not valid yet, an `exp` or `nbf` that is not a number, unknown `kid`, HMAC/`none` alg) | Fetch the PRM document from the challenge URL, get a token from the advertised AS with `aud` = `[gateway.auth] resource`. An identity provider that writes `exp` or `nbf` as a string must write a number of seconds instead: RFC 7519 requires one. A token refused as expired, or as not valid yet, just after it was issued points at the clocks: `mcpdef doctor` measures how far this machine's is from the identity provider's, of which 60 s are allowed. Set it by NTP. |
 | HTTP `403` `origin "…" not allowed` | Browser cross-site `Origin` (DNS-rebinding defense) | Add the origin to `[gateway] allowed_origins` if it is your web app. |
-| HTTP `405` on `GET /mcp` | No server→client SSE stream in this phase | Expected; use `POST`. A change to the tools shows on the next `tools/list`. |
+| HTTP `405` on `GET /mcp` | No standalone server→client SSE stream | Expected; use `POST`. A 2026-07-28 client that wants word of changes opens a `subscriptions/listen` `POST` asking for `toolsListChanged`; any other sees a change to the tools on its next `tools/list`. |
 | HTTP `413` | Request body > 2 MiB (`MAX_BODY_BYTES`) | JSON-RPC messages are small by design; oversized tool args need a code change. |
 | HTTP `503` + `Retry-After: 1`, `gateway overloaded — retry shortly` | `max_inflight` cap reached (deliberate shed, never an unbounded queue) | Retry; raise `max_inflight` or add replicas if sustained. |
 | HTTP `404` on `/.well-known/oauth-protected-resource` | `[gateway.auth]` disabled, or its `methods` do not name `bearer` (`methods = ["mtls"]`) | Expected: no token is asked for. |

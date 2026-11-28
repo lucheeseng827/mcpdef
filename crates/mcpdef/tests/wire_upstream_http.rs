@@ -304,6 +304,8 @@ fn modern_only(name: &str) -> bool {
 /// One POST as a recording upstream received it.
 struct Received {
     method: Option<String>,
+    /// The id the request went up under, if it was one.
+    id: Option<Id>,
     /// Every [`modern_only`] header it came with, as `(name, value)`.
     modern_headers: Vec<(String, String)>,
     /// The `MCP-Protocol-Version` header, if one came.
@@ -330,6 +332,7 @@ async fn recording_legacy_upstream(
                 let msg = Message::from_json_line(&body).ok();
                 let seen = Received {
                     method: msg.as_ref().and_then(|m| m.method().map(str::to_string)),
+                    id: msg.as_ref().and_then(|m| m.id.clone()),
                     modern_headers: headers
                         .iter()
                         .filter(|(name, _)| modern_only(name.as_str()))
@@ -660,10 +663,24 @@ async fn a_legacy_streamable_upstream_is_sent_no_mirrored_headers() {
                 );
             }
         }
-        // Only those keys go: the relayed call keeps the rest of its `_meta`.
+        // Only those keys go: the relayed call keeps the rest of its `_meta`,
+        // its progress token sent up under a private one, as its id is.
         let last = received.last().expect("the relayed call was received");
         assert_eq!(last.method.as_deref(), Some(method::TOOLS_CALL));
-        assert_eq!(last.meta, Some(json!({ "progressToken": 7 })), "{spec:?}");
+        let meta = last.meta.as_ref().and_then(|m| m.as_object());
+        let meta = meta.unwrap_or_else(|| panic!("{spec:?}: no `_meta` on the call"));
+        assert_eq!(
+            meta.keys().collect::<Vec<_>>(),
+            ["progressToken"],
+            "{spec:?}"
+        );
+        // The call's private id, which its progress comes back under.
+        let Some(Id::Num(private)) = last.id else {
+            panic!("{spec:?}: the call went up under {:?}", last.id)
+        };
+        assert_eq!(meta["progressToken"], json!(private), "{spec:?}");
+        // Neither the client's id nor its token.
+        assert!(![2, 7].contains(&private), "{spec:?}: went up as {private}");
     }
 }
 

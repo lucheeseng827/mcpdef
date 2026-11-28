@@ -27,7 +27,9 @@ crates; most users want the `mcpdef` binary, not this library directly.
   requests need a token, kept until 30 s before it expires, and fetched afresh on a `401`. With no
   token to send, a request is not sent. `RequestAuth::expires_at` says when the token it holds
   expires, and `TlsWatch::client_not_after` when the certificate a connection presents does.
-- Spawns stdio upstreams with token-broker env injection so servers never hold long-lived creds.
+- Spawns stdio upstreams with the secrets their config names injected into the environment, and
+  the variables the gateway reads its own secrets from withheld, so a client's token never
+  reaches them.
 - Bridges Streamable HTTP and the legacy 2024-11-05 HTTP+SSE transport (probe/fallback, `Last-Event-ID` resumption).
 - Enforces the egress/SSRF guard: cloud-metadata block, private/loopback classification, and DNS pinning.
 - Reads the certificate and key a listener serves (`read_served`) by the rules a client certificate is

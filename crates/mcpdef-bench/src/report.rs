@@ -37,6 +37,10 @@ pub struct Machine {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Params {
     pub quick: bool,
+    /// A long run: ten times a full run's timed calls, from one client. Absent
+    /// from the reports of other runs, and of runs made before it was an option.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long: bool,
     /// Unmeasured calls before each measured run. The slow-neighbour scenario
     /// makes at least twice as many as it has clients.
     pub warmup: usize,
@@ -56,6 +60,43 @@ pub struct Params {
     pub neighbour_beside_ms: u64,
     pub idle_upstreams: usize,
     pub idle_load_requests: usize,
+}
+
+/// How long a run is. A full run is what every table in docs/PERFORMANCE.md
+/// comes from, a quick run is sized for CI, and a long run times ten times a
+/// full run's calls, for the bar's first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    Quick,
+    Full,
+    Long,
+}
+
+impl Size {
+    /// The size `--quick` and `--long` ask for: quick wins, as a CI-sized run
+    /// is the one that must stay short.
+    pub fn of(quick: bool, long: bool) -> Size {
+        match (quick, long) {
+            (true, _) => Size::Quick,
+            (false, true) => Size::Long,
+            (false, false) => Size::Full,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Size::Quick => "quick",
+            Size::Full => "full",
+            Size::Long => "long",
+        }
+    }
+}
+
+impl Params {
+    /// The size of run these are the parameters of.
+    pub fn size(&self) -> Size {
+        Size::of(self.quick, self.long)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -221,7 +262,63 @@ fn signed_diff(a: u64, b: u64) -> i64 {
     i64::try_from(a).unwrap_or(i64::MAX) - i64::try_from(b).unwrap_or(i64::MAX)
 }
 
+/// Add to `out` a scenario's calls if not every one of the `requests` it made
+/// came back as expected.
+fn count_calls(out: &mut Vec<String>, what: String, calls: &Summary, requests: usize) {
+    if calls.errors > 0 || calls.n < requests {
+        out.push(format!(
+            "{what}: {} of {requests} calls came back as expected",
+            calls.n
+        ));
+    }
+}
+
 impl Report {
+    /// Where the run fell short of a measurement: a scenario in which a call
+    /// failed or came back wrong, or one that made fewer calls than it was
+    /// asked to. Its percentiles would then describe only the calls that went
+    /// right, and a gateway that broke halfway could read as fast.
+    pub fn shortfalls(&self) -> Vec<String> {
+        let (sc, requests) = (&self.scenarios, self.params.requests);
+        let mut out = Vec::new();
+        for (name, rows) in [
+            ("allowed", &sc.allowed),
+            ("allowed-bearer", &sc.allowed_bearer),
+            ("allowed-bearer-fsync", &sc.allowed_bearer_fsync),
+        ] {
+            for a in rows {
+                let c = a.concurrency;
+                let direct = format!("{name}, {c} client(s), straight to the upstream");
+                count_calls(&mut out, direct, &a.direct, requests);
+                let via = format!("{name}, {c} client(s), through the gateway");
+                count_calls(&mut out, via, &a.gateway, requests);
+            }
+        }
+        for d in &sc.denied {
+            let what = format!("denied, {} client(s)", d.concurrency);
+            count_calls(&mut out, what, &d.gateway, requests);
+        }
+        if let Some(w) = &sc.wasm_instantiate {
+            count_calls(
+                &mut out,
+                "wasm-instantiate".into(),
+                &w.instantiate,
+                requests,
+            );
+        }
+        // These run for a time rather than a number of calls: none may fail.
+        for n in &sc.slow_neighbour {
+            let failed = n.alone.errors + n.beside_slow.errors;
+            if failed > 0 {
+                out.push(format!(
+                    "slow-neighbour over {}: {failed} calls failed",
+                    n.transport
+                ));
+            }
+        }
+        out
+    }
+
     /// The report as Markdown: a header and one table per scenario that ran.
     pub fn render(&self) -> String {
         let mut s = String::new();
@@ -241,7 +338,7 @@ impl Report {
                 .as_deref()
                 .map(|c| format!(" · commit `{}`", c.chars().take(12).collect::<String>()))
                 .unwrap_or_default(),
-            if self.params.quick { "quick" } else { "full" },
+            self.params.size().name(),
         );
         if let Some(note) = &self.note {
             let _ = writeln!(s, "\n> {note}");
@@ -605,6 +702,82 @@ mod tests {
         r.commit = Some(format!("a{}", "é".repeat(15)));
         let cut = format!(" · commit `a{}`", "é".repeat(11));
         assert!(r.render().contains(&cut));
+    }
+
+    /// A run with a failed call, or a call missing, is no measurement: its
+    /// percentiles leave those calls out.
+    #[test]
+    fn a_run_whose_calls_did_not_all_come_back_falls_short() {
+        let complete: Report =
+            serde_json::from_str(include_str!("../baselines/serialized.json")).unwrap();
+        assert_eq!(complete.shortfalls(), Vec::<String>::new());
+
+        let mut failed = complete.clone();
+        let row = &mut failed.scenarios.allowed[0].gateway;
+        (row.n, row.errors) = (2_997, 3);
+        assert_eq!(
+            failed.shortfalls(),
+            ["allowed, 1 client(s), through the gateway: 2997 of 3000 calls came back as expected"]
+        );
+
+        // A worker that stopped early takes its calls with it, and counts none
+        // of them as errors.
+        let mut missing = complete.clone();
+        missing.scenarios.denied[0].gateway.n = 2_999;
+        assert_eq!(
+            missing.shortfalls(),
+            ["denied, 1 client(s): 2999 of 3000 calls came back as expected"]
+        );
+
+        let mut slow = complete.clone();
+        slow.scenarios.slow_neighbour[0].beside_slow.errors = 2;
+        assert_eq!(
+            slow.shortfalls(),
+            ["slow-neighbour over http: 2 calls failed"]
+        );
+    }
+
+    /// Every committed run made all its calls, and every one came back as
+    /// expected.
+    #[test]
+    fn the_committed_runs_fall_short_nowhere() {
+        for text in [
+            include_str!("../baselines/serialized.json"),
+            include_str!("../baselines/serialized-quick.json"),
+            include_str!("../baselines/serialized-200-clients.json"),
+            include_str!("../baselines/release-build-glibc.json"),
+            include_str!("../baselines/release-build-static-musl.json"),
+            include_str!("../baselines/0.4.0-glibc.json"),
+            include_str!("../baselines/0.4.0-static-musl.json"),
+            include_str!("../baselines/audit-fsync-and-wasm-glibc.json"),
+            include_str!("../baselines/audit-fsync-static-musl.json"),
+            include_str!("../baselines/wasm-instantiate-static-musl.json"),
+            include_str!("../baselines/0.5.0-long-glibc-1.json"),
+            include_str!("../baselines/0.5.0-long-glibc-2.json"),
+            include_str!("../baselines/0.5.0-long-glibc-3.json"),
+            include_str!("../baselines/0.5.0-long-static-musl-1.json"),
+            include_str!("../baselines/0.5.0-long-static-musl-2.json"),
+            include_str!("../baselines/0.5.0-long-static-musl-3.json"),
+            include_str!("../baselines/0.6.0-glibc.json"),
+            include_str!("../baselines/0.6.0-static-musl.json"),
+            include_str!("../baselines/0.6.0-long-glibc-1.json"),
+            include_str!("../baselines/0.6.0-long-glibc-2.json"),
+            include_str!("../baselines/0.6.0-long-glibc-3.json"),
+            include_str!("../baselines/0.6.0-long-static-musl-1.json"),
+            include_str!("../baselines/0.6.0-long-static-musl-2.json"),
+            include_str!("../baselines/0.6.0-long-static-musl-3.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-glibc.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-static-musl.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-long-glibc-1.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-long-glibc-2.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-long-glibc-3.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-long-static-musl-1.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-long-static-musl-2.json"),
+            include_str!("../baselines/0.5.0-beside-0.6.0-long-static-musl-3.json"),
+        ] {
+            let run: Report = serde_json::from_str(text).unwrap();
+            assert_eq!(run.shortfalls(), Vec::<String>::new(), "{:?}", run.note);
+        }
     }
 
     #[test]

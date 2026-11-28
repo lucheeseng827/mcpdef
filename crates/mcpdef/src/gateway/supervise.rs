@@ -2,7 +2,9 @@
 //! Keeping upstreams up: each one's health, a start that opens them all at once,
 //! and a task per upstream that starts it again whenever it goes down.
 
-use super::{lock, open_within, Budget, Gateway, Inner, Listed, Opened, Slot, UpstreamOptions};
+use super::{
+    lock, open_within, Budget, Gateway, Inner, Introduction, Listed, Opened, Slot, UpstreamOptions,
+};
 use crate::redact::redact_urls;
 use anyhow::Result;
 use mcpdef_transport::{rfc3339, DownWatch, PeerCertificate, TlsWatch, Transport, TransportError};
@@ -160,6 +162,16 @@ pub struct Offers {
     pub prompts: bool,
     /// It says when its tools change (`capabilities.tools.listChanged`).
     pub tools_list_changed: bool,
+    /// It says when its prompts change (`capabilities.prompts.listChanged`).
+    pub prompts_list_changed: bool,
+    /// It says when its resources change
+    /// (`capabilities.resources.listChanged`).
+    pub resources_list_changed: bool,
+    /// It says when a resource it was asked to watch changes
+    /// (`capabilities.resources.subscribe`): through `resources/subscribe` on
+    /// the 2025-11-25 wire, a listen's `resourceSubscriptions` on the
+    /// 2026-07-28 one.
+    pub resources_subscribe: bool,
 }
 
 impl Offers {
@@ -167,6 +179,12 @@ impl Offers {
     /// declared `null` or `false`, is not offered.
     pub(super) fn of(reply: Option<&serde_json::Value>) -> Offers {
         let capabilities = reply.and_then(|reply| reply.get("capabilities"));
+        let says = |pointer: &str| {
+            capabilities
+                .and_then(|c| c.pointer(pointer))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
         let declared = |name: &str| {
             capabilities.and_then(|c| c.get(name)).is_some_and(|c| {
                 !matches!(c, serde_json::Value::Null | serde_json::Value::Bool(false))
@@ -175,10 +193,10 @@ impl Offers {
         Offers {
             resources: declared("resources"),
             prompts: declared("prompts"),
-            tools_list_changed: capabilities
-                .and_then(|c| c.pointer("/tools/listChanged"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            tools_list_changed: says("/tools/listChanged"),
+            prompts_list_changed: says("/prompts/listChanged"),
+            resources_list_changed: says("/resources/listChanged"),
+            resources_subscribe: says("/resources/subscribe"),
         }
     }
 }
@@ -614,7 +632,7 @@ impl Gateway {
         connect: &Connect,
         options: UpstreamOptions,
     ) -> Result<Opened> {
-        let client = Arc::clone(&self.inner.client_info);
+        let client = self.introduction(id);
         let budget = self.opening_budget(options.spec);
         let (transport, listed) = reach(id, connect, options, &client, &budget).await?;
         Ok(self.admit(id, transport, listed, options).await)
@@ -630,11 +648,15 @@ impl Gateway {
     ) {
         let mut shutdown = self.inner.shutdown.subscribe();
         let mut retired = tenure.subscribe();
+        let me = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             tokio::select! {
                 reason = watch.down() => {
                     let reason = health.record_down(&reason);
                     eprintln!("mcpdef: upstream '{id}' is down: {reason}");
+                    if let Some(gw) = Gateway::upgrade(&me) {
+                        gw.went_down(&id);
+                    }
                 }
                 _ = shutdown.changed() => {}
                 () = retirement(&mut retired) => {}
@@ -671,7 +693,7 @@ pub(super) async fn reach(
     id: &str,
     connect: &Connect,
     options: UpstreamOptions,
-    client: &serde_json::Value,
+    client: &Introduction,
     budget: &Budget,
 ) -> Result<(Box<dyn Transport>, Listed)> {
     let mut transport = connect().await?;
@@ -762,6 +784,7 @@ impl Keeper {
                         self.id,
                         secs(left)
                     );
+                    gw.went_down(&self.id);
                     gw.audit_upstream(&self.id, UpstreamEvent::Down).await;
                 }
             }
@@ -806,6 +829,7 @@ impl Keeper {
             self.id,
             secs(delay)
         );
+        gw.went_down(&self.id);
         gw.audit_upstream(&self.id, UpstreamEvent::Down).await;
         Some(delay)
     }
@@ -819,16 +843,35 @@ impl Keeper {
         let (client, budget) = {
             let gw = Gateway::upgrade(&self.me)?;
             (
-                Arc::clone(&gw.inner.client_info),
+                gw.introduction(&self.id),
                 gw.opening_budget(self.options.spec),
             )
         };
         // No hold on the gateway while the upstream opens, however long that
         // takes: dropping the gateway must still close everything at once.
-        let reached = tokio::select! {
-            reached = reach(&self.id, &self.connect, self.options, &client, &budget) => reached,
-            _ = self.shutdown.changed() => return None,
-            () = retirement(&mut self.retired) => return None,
+        // The connection serving meanwhile, if one is, is watched: one that
+        // goes down is said to as it does, not once the opening settles.
+        let reaching = reach(&self.id, &self.connect, self.options, &client, &budget);
+        tokio::pin!(reaching);
+        let reached = loop {
+            let serving = self.replacing.clone();
+            tokio::select! {
+                reached = &mut reaching => break reached,
+                _ = self.shutdown.changed() => return None,
+                () = retirement(&mut self.retired) => return None,
+                reason = until_down(serving.as_ref()) => {
+                    self.replacing = None;
+                    self.asked = false;
+                    let gw = Gateway::upgrade(&self.me)?;
+                    let reason = self.health.record_down(&reason);
+                    eprintln!(
+                        "mcpdef: upstream '{}' is down: {reason}; it is being opened again",
+                        self.id
+                    );
+                    gw.went_down(&self.id);
+                    gw.audit_upstream(&self.id, UpstreamEvent::Down).await;
+                }
+            }
         };
         let gw = Gateway::upgrade(&self.me)?;
         match reached {
@@ -891,14 +934,18 @@ mod tests {
     #[test]
     fn offers_are_read_from_the_capabilities_a_reply_declares() {
         let reply = serde_json::json!({ "capabilities": {
-            "tools": { "listChanged": true }, "resources": {}
+            "tools": { "listChanged": true },
+            "resources": { "listChanged": true, "subscribe": true }
         } });
         assert_eq!(
             Offers::of(Some(&reply)),
             Offers {
                 resources: true,
                 prompts: false,
-                tools_list_changed: true
+                tools_list_changed: true,
+                prompts_list_changed: false,
+                resources_list_changed: true,
+                resources_subscribe: true,
             }
         );
         let reply = serde_json::json!({ "capabilities": {
@@ -909,7 +956,10 @@ mod tests {
             Offers {
                 resources: false,
                 prompts: true,
-                tools_list_changed: false
+                tools_list_changed: false,
+                prompts_list_changed: false,
+                resources_list_changed: false,
+                resources_subscribe: false,
             }
         );
         // A reply that declares nothing offers nothing.

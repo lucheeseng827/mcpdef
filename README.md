@@ -7,8 +7,9 @@ A fast, self-hostable, **single-binary MCP gateway & governance plane** in Rust
 caveat under [Install / build](#install--build)).
 MCPdef sits *in the data path* between agents and **MCP (Model Context Protocol)**
 servers: it multiplexes transports (stdio / legacy HTTP+SSE / Streamable HTTP),
-terminates and **brokers** auth so individual servers never hold long-lived
-creds, decides **allow / deny / transform** per call, can sandbox untrusted
+terminates client auth and **brokers** upstream credentials, so a client's token
+is never passed through and a server holds only the credentials its own config
+gives it, decides **allow / deny / transform** per call, can sandbox untrusted
 third-party servers in **WASM (Wasmtime)**, and writes a **tamper-evident audit
 ledger** of every tool call. MCP adoption raced ahead of IT governance — orgs
 already run dozens of MCP servers with scattered credentials, duplicate servers
@@ -24,6 +25,45 @@ proxy** — inline injection / secret-exfil detection with MCP-wire rule packs. 
 OSS engine and the paid `ee/` governance plane share one repository under a
 documented open-core boundary (the licensing note is under
 [Install / build](#install--build)).
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/lucheeseng827/mcpdef?sort=semver)](https://github.com/lucheeseng827/mcpdef/releases)
+[![crates.io](https://img.shields.io/crates/v/mcpdef)](https://crates.io/crates/mcpdef)
+[![Docker pulls](https://img.shields.io/docker/pulls/mancube/mcpdef)](https://hub.docker.com/r/mancube/mcpdef)
+[![Image size](https://img.shields.io/docker/image-size/mancube/mcpdef?sort=semver&label=image)](https://hub.docker.com/r/mancube/mcpdef)
+[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/mcpdef)
+
+**Status: released.** The current release is **0.5.0**. Each tagged release
+publishes:
+- signed static binaries for Linux (musl, `x86_64` and `aarch64`) and macOS
+  (`x86_64` and `aarch64`), with a CycloneDX SBOM per crate, on the
+  [GitHub release](https://github.com/lucheeseng827/mcpdef/releases);
+- a multi-arch image (`linux/amd64`, `linux/arm64`), `mancube/mcpdef`;
+- the engine crates on crates.io (`cargo binstall mcpdef`, `cargo install mcpdef`);
+- a Homebrew formula, `Formula/mcpdef.rb`, in the GitHub repository.
+
+The main branch carries work for the next release, listed under *Unreleased* in
+[CHANGELOG.md](./CHANGELOG.md); what 0.5.0 contains is its own section there.
+
+## See it in action
+
+The console is served by the gateway itself, on the admin port
+(`[gateway.admin]`, see [Observability](#observability)): no separate frontend
+and no external stack. It shows what was called, what was refused and why, and
+the ledger behind both. The screenshots are of a live gateway fronting two stdio
+servers.
+
+| Overview — calls, allowed and denied, denials by rule, the most-called tools | Audit log — the hash-linked ledger, filtered, verified, exported or tailed live |
+|---|---|
+| [![MCPdef console overview](docs/screenshots/console-overview.webp)](docs/screenshots/console-overview.webp) | [![MCPdef console audit log](docs/screenshots/console-audit.webp)](docs/screenshots/console-audit.webp) |
+
+| Servers & tools — each upstream, its tools, pin drift and health | Policy — transform, allow and deny rules, RBAC and profiles, read from the config | Inspect — injection and secret-exfil findings |
+|---|---|---|
+| [![MCPdef console servers and tools](docs/screenshots/console-servers.webp)](docs/screenshots/console-servers.webp) | [![MCPdef console policy](docs/screenshots/console-policy.webp)](docs/screenshots/console-policy.webp) | [![MCPdef console inspect findings](docs/screenshots/console-inspect.webp)](docs/screenshots/console-inspect.webp) |
+
+| Connections — TLS on the listeners and to upstreams, certificates by expiry | Grafana — call rate by decision, denies by rule, calls by server, latency p50/p95 |
+|---|---|
+| [![MCPdef console connections](docs/screenshots/console-connections.webp)](docs/screenshots/console-connections.webp) | [![Grafana mcpdef gateway governance dashboard](docs/screenshots/grafana-dashboard.png)](docs/screenshots/grafana-dashboard.png) |
 
 ## How it fits together
 
@@ -187,12 +227,9 @@ which checks the assertions and signs them in to MCPdef over OpenID Connect —
 [docs/SAML.md](./docs/SAML.md), and a compose file to try it,
 [deploy/compose/sso-saml](./deploy/compose/sso-saml).
 
-![The MCPdef console's overview: calls, allowed and denied, denials by rule, the most-called tools and the latest denials](./docs/screenshots/console.png)
-
-`/metrics` feeds any Prometheus/Grafana setup — e.g. the cluster lab ships a
-ready-made dashboard ([deploy/cluster-lab](./deploy/cluster-lab)):
-
-![Grafana "mcpdef — gateway governance" dashboard: call rate by decision, denies by rule, calls by server, latency p50/p95](./docs/screenshots/grafana-dashboard.png)
+The console's pages are shown under [See it in action](#see-it-in-action).
+`/metrics` feeds any Prometheus/Grafana setup; an importable dashboard, the one
+shown there, is in [deploy/grafana](./deploy/grafana).
 
 ## Quickstart — see it working
 
@@ -270,7 +307,7 @@ Finally, serve it to MCP clients over Streamable HTTP (`mcpdef up` =
 
 ```text
 $ ./target/debug/mcpdef up --config quickstart.toml
-mcpdef 0.5.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
+mcpdef 0.6.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
 
 $ curl -s -X POST http://127.0.0.1:7878/mcp \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
@@ -298,7 +335,7 @@ $ mcpdef up
 mcpdef: there is no mcpdef.toml here, so one is written from what your clients run:
   mock: ./mock_mcp_server (from Claude Code)
 mcpdef: wrote mcpdef.toml. Point a client at the gateway with `mcpdef connect <client> --write --replace`: it also takes the servers the gateway fronts out of the file it writes, so that the client does not see their tools twice, and names any it still has in another file
-mcpdef 0.5.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
+mcpdef 0.6.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
 ```
 
 Then, in another shell, point the client at the gateway:
@@ -357,7 +394,7 @@ refusal reaches the client from Envoy as a `403` with a JSON-RPC error:
 
 ```text
 $ mcpdef filter --config mcpdef.toml
-mcpdef 0.5.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
+mcpdef 0.6.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
 ```
 
 As with a hook, what only the path sees, a server's tool definitions and
@@ -461,7 +498,7 @@ Install the release binary, from the release archives:
 cargo binstall mcpdef                       # the release binary, in seconds
 cargo install mcpdef --locked               # or compile it: the gateway alone
 cargo install mcpdef --locked --features mock   # with the quickstart's demo server
-docker pull mancube/mcpdef:v0.5.0           # or the container image
+docker pull mancube/mcpdef:v0.6.0           # or the container image
 ```
 
 Or build the binary `mcpdef`:
@@ -572,14 +609,14 @@ The crate layout is in the table below.
 
 ## Status
 
-**0.5.0.** The design doc set is complete, and the gateway ships as a
+**0.6.0.** The design doc set is complete, and the gateway ships as a
 working Cargo workspace under [`crates/`](./crates):
 
 | Crate | Role |
 |---|---|
 | [`mcpdef`](./crates/mcpdef) | the single binary — config, the gateway proxy loop, the downstream **Streamable HTTP listener** (`run --http` / `up`, with **OAuth 2.1** termination + **RBAC**, and **TLS** from files or a local CA of its own), CLI (`run`/`up`/`import`/`hook`/`hook install`/`filter`/`bridge`/`connect`/`call`/`validate`/`doctor`/`version`/`servers list`/`tools list`/`audit verify`/`audit tail`/`receipts key`/`receipts jwks`/`receipts export`/`receipts verify`/`bundle key`/`bundle jwks`/`bundle sign`/`bundle verify`/`bundle apply`/`egress show`/`tls init`/`tls show`/`tls export-ca`/`tls issue`/`tls revoke`/`tls pin`/`pin`/`diff-tools`) |
 | [`mcpdef-core`](./crates/mcpdef-core) | the normalized JSON-RPC 2.0 envelope + MCP method/decision types (MCPdef's own — the project has no MCP SDK dependency) |
-| [`mcpdef-transport`](./crates/mcpdef-transport) | the `Transport` trait + stdio child (with **token-broker env injection**), **Streamable HTTP + legacy HTTP+SSE bridge**, and the **egress/SSRF guard** (metadata block + DNS pinning) |
+| [`mcpdef-transport`](./crates/mcpdef-transport) | the `Transport` trait + stdio child (with **token-broker env injection**), **Streamable HTTP + legacy HTTP+SSE bridge**, a call's **progress handed on as it is read**, an upstream's **own streams** (a 2025-11-25 server's `GET` stream, a 2026-07-28 server's `subscriptions/listen`), a server's **requests answered by the call they came for**, and the **egress/SSRF guard** (metadata block + DNS pinning) |
 | [`mcpdef-sandbox`](./crates/mcpdef-sandbox) | the **in-path WASM sandbox** — run an untrusted MCP server under **Wasmtime** behind the same `Transport` seam, with **fuel** (CPU) + **memory** caps and an **optional wall-clock deadline** (epoch). Two paths: a **core module** against an **empty linker** (zero ambient capability — no fs/net/clock), or a **`wasm32-wasip2` component** (the `mcpdef:server` WIT world) under **capability-scoped WASI** whose only grant is outbound TCP, gated by a **per-destination egress allowlist** (default deny-all; reuses the egress IP classification) |
 | [`mcpdef-policy`](./crates/mcpdef-policy) | the deny-by-default tool allowlist (**glob allow/deny + reusable named profiles**), the **RBAC** role→grant model, and the **policy-as-code** rule engine — per-agent / per-argument allow/deny (`[[policy]]`) layered over the allowlist |
 | [`mcpdef-secrets`](./crates/mcpdef-secrets) | **secret references** — a value from a file, a variable or the config itself, read when needed into memory wiped on drop, and never printed |
@@ -611,10 +648,13 @@ what changed (`mcpdef pin` / `mcpdef diff-tools`), including while it runs: a se
 that sends `notifications/tools/list_changed` has its tools listed and checked
 again. A 2026-07-28 server that must ask the user something first can: its
 `InputRequiredResult` is scanned, audited and passed back to a client that can
-answer it, and the client's retry is governed as a new call. It defends its own
+answer it, and the client's retry is governed as a new call. A 2025-11-25 server that
+asks its client for an elicitation, a sampling or its roots reaches a client that can
+answer, as `[gateway] input_capabilities` allows: a 2025-11-25 client on stdio gets the
+request, and a 2026-07-28 client an interim result whose retry answers the server. It defends its own
 availability with
 **token-bucket rate limiting** (per-tool + global → a `rate-limited` audit) and a
-**per-call upstream timeout** (a wedged upstream is failed as `upstream-timeout`,
+**per-call upstream timeout**, five minutes unless set (a wedged upstream is failed as `upstream-timeout`,
 not left to hang), and it **supervises its upstreams**: they open in parallel, one
 that cannot start does not stop the gateway, and one that goes down is restarted
 with backoff while calls to it fail fast (`upstream-down`). It **reloads its config**
@@ -675,15 +715,17 @@ authenticated HTTP callers, not this local CLI) and prints the result. Driven by
 [`mcpdef.toml`](./mcpdef.example.toml). Speaks MCP **2025-11-25** by default and the stateless
 **2026-07-28** revision when asked: `[gateway] wire` picks what the listener
 serves, `[[server]] spec` what each upstream speaks, and one gateway can front
-both at once. See [docs/WIRE.md](./docs/WIRE.md) for what each era gets and which
-parts of the newer revision are not implemented yet.
+both at once. On the newer revision a call's progress reaches its client while it
+runs, a client can cancel a call and have its server told, and `subscriptions/listen`
+tells a client of a list or a resource changing. See [docs/WIRE.md](./docs/WIRE.md) for
+what each era gets, and what is left out and why.
 
 ```sh
 cargo run -p mcpdef -- validate --config mcpdef.example.toml
 cargo run -p mcpdef -- up --config mcpdef.example.toml          # bring it up over Streamable HTTP (= run --http)
 cargo run -p mcpdef -- call list_issues --args '{}' --config mcpdef.example.toml  # one-shot governed tool call
 cargo run -p mcpdef -- audit verify    # offline hash-chain check
-cargo test --workspace  # 1,321 tests: unit + stdio/HTTP transports + TLS/mTLS + egress + policy + pin (drift grades) + bundles + rate-limit + OAuth/RBAC + wasm-sandbox + inspect + ledger + receipts + hook + filter + OTel + console API + CLI
+cargo test --workspace  # 1,532 tests: unit + stdio/HTTP transports + streamed answers + cancellation + listen streams + server requests (relay, MRTR bridge) + TLS/mTLS + egress + policy + pin (drift grades) + bundles + rate-limit + OAuth/RBAC + wasm-sandbox + inspect + ledger + receipts + hook + filter + OTel + console API + CLI
 ```
 
 The **policy-as-code** engine's `transform` rules (Phase 3) now rewrite a tool

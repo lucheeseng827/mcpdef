@@ -115,12 +115,20 @@ impl super::Gateway {
     /// tool's annotations at any time. A change between this check and the
     /// call is harmless to the upstream, whose headers are made from the call
     /// as it is sent, by what its tools say then.
-    pub fn check_param_headers<'a, F>(&self, msg: &Message, get: F) -> Result<(), WireError>
+    ///
+    /// Returns the names, lower-cased, of the headers the annotations make:
+    /// an `Mcp-Param-*` the call carries under any other name is one the
+    /// gateway does not recognise, and forwards.
+    pub fn check_param_headers<'a, F>(
+        &self,
+        msg: &Message,
+        get: F,
+    ) -> Result<Vec<String>, WireError>
     where
         F: Fn(&str) -> Option<&'a str>,
     {
         if !msg.is_request() || msg.method() != Some(method::TOOLS_CALL) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let g = self.inner.governance.load();
         let annotations = msg
@@ -136,7 +144,8 @@ impl super::Gateway {
                 up.mirroring.headers.get(tool).cloned()
             })
             .unwrap_or_default();
-        wire::validate_param_headers(msg, get, &annotations)
+        wire::validate_param_headers(msg, get, &annotations)?;
+        Ok(annotations.iter().map(ParamHeader::header_name).collect())
     }
 }
 

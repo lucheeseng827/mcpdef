@@ -47,7 +47,7 @@ docker compose logs -f mcpdef           # "mcpdef X.Y.Z ready Â· N upstream(s) Â
   that user (`sudo chown 65532:65532 <dir>`).
 
 Upgrade: bump the `image:` tag in `compose.yaml` (a release's tag is its version
-with a `v`: `v0.5.0`), `docker compose pull && docker compose up -d`.
+with a `v`: `v0.6.0`), `docker compose pull && docker compose up -d`.
 State (the ledger) survives.
 
 Secrets and certificates on a VM:
@@ -316,12 +316,32 @@ Metrics live on the admin listener, so enable it first: `--set admin.enabled=tru
   store (no cross-replica coordination in OSS), so scale out only if you
   aggregate the ledgers downstream. One replica serves calls concurrently: a
   slow upstream holds up no call to another.
+- **A client asked for input, across replicas.** When a 2025-11-25 server
+  asks a 2026-07-28 client something mid-call, the call waits on the replica
+  that runs it, and the client is given a `requestState` only that replica
+  can read ([WIRE.md](./WIRE.md)). Its retry must reach the same replica:
+  route a client's requests to one replica (session affinity on the client's
+  address or its credential). A restart, or another replica, refuses the
+  state, and the client starts the call again.
 - **Exposing it.** For traffic from outside the cluster, front `:7878` with an
   Ingress that terminates TLS, or have the gateway serve it with
   `[gateway.tls] mode = "files"` from a cert-manager Secret mounted with
   `extraVolumes` (a `LoadBalancer` Service passing TCP through), and enable
   `[gateway.auth]` (OAuth 2.1) in `config`. Do **not** expose `:7879` without
   a sign-in: the identity provider's (above), or an auth proxy's.
+- **A streamed answer through a proxy.** A `tools/call` that says something
+  before its answer, from a client that accepts `text/event-stream`, is
+  answered as an SSE stream ([WIRE.md](./WIRE.md)); any other call gets one
+  JSON object. The events reach the client as they are written only if nothing
+  between buffers the response. MCPdef sends `X-Accel-Buffering: no`, which
+  nginx, ingress-nginx among its deployments, honours. For another proxy, turn
+  response buffering off for the MCP path.
+- **A silent call through a proxy.** A call may say nothing between two
+  events, or before its answer, for as long as it runs, and a proxy closes a
+  response silent for longer than its read timeout (60 s in nginx).
+  `upstream_timeout_ms` is unset by default, which lets a call run as long as
+  it takes. Set it, and give the proxy's read timeout a margin over it, or
+  raise the proxy's timeout past the longest a call may be silent.
 
 ## On a network with no route out
 

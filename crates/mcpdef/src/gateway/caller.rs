@@ -2,9 +2,13 @@
 //! Who a request is from: what its transport established, and what a call's
 //! audit records and RBAC gate make of it.
 
+use axum::http::HeaderMap;
 use mcpdef_auth::Principal;
 use mcpdef_policy::Rbac;
+use mcpdef_transport::Along;
 use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::watch;
 
 /// Who a request is from, as its transport established it: the bearer token
 /// it carried, the client certificate it came with, and where from.
@@ -22,7 +26,91 @@ pub struct Caller {
     /// `traceparent` header): its trace and the caller's span. A request's
     /// own `_meta` names the one its records keep before this.
     pub trace: Option<(String, String)>,
+    /// The `Mcp-Param-{Name}` headers a 2026-07-28 `tools/call` carried that
+    /// no annotation of its tool names. Its upstream is sent them as they
+    /// came, as the revision has an intermediary forward a header it does not
+    /// recognise.
+    pub param_headers: HeaderMap,
+    /// Where a `tools/call`'s own messages go while it runs, if its transport
+    /// can carry them to the client: its progress, under the client's token,
+    /// and the log messages in its upstream's answer. None for a caller that
+    /// is answered with the result alone.
+    pub along: Option<Along>,
+    /// What says the caller gave up on a `tools/call`, if its transport can
+    /// tell: a 2026-07-28 client that closed its stream or connection, or a
+    /// stdio client's `notifications/cancelled`. The call then stops, its
+    /// upstream is told in the way its revision cancels, and it is recorded
+    /// as the gates decided it, under `rule = "cancelled"`. None for a caller
+    /// whose call runs to its end whatever it does.
+    pub cancel: Option<Cancellation>,
+    /// The SHA-256 of the client key the caller came with, if it came with
+    /// one the gateway issued (`[[key]]`). A listen stream it opens ends when
+    /// a reload no longer issues that key.
+    pub key: Option<[u8; 32]>,
 }
+
+/// A caller giving up on its call. Every clone hears it, and one that asks
+/// after the caller gave up hears it too.
+#[derive(Clone, Debug)]
+pub struct Cancellation(Arc<watch::Sender<bool>>);
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Cancellation(Arc::new(watch::channel(false).0))
+    }
+}
+
+impl Cancellation {
+    /// Give up on the call.
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Whether the call has been given up on.
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Done once the call is given up on, and pending until then.
+    pub async fn cancelled(&self) {
+        let mut given_up = self.0.subscribe();
+        // This clone keeps the sender, so the wait ends only when it is told.
+        let _ = given_up.wait_for(|cancelled| *cancelled).await;
+    }
+
+    /// What gives up on the call when it is dropped, unless disarmed first:
+    /// held by a handler that its client's going drops mid-call.
+    pub fn on_drop(&self) -> CancelOnDrop {
+        CancelOnDrop(Some(self.clone()))
+    }
+
+    /// Whether `other` is this cancellation, not another one.
+    pub fn same(&self, other: &Cancellation) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// See [`Cancellation::on_drop`].
+#[derive(Debug)]
+pub struct CancelOnDrop(Option<Cancellation>);
+
+impl CancelOnDrop {
+    /// Keep the call going after all: its handler finished with it.
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+/// The `Mcp-Param-*` headers of a caller no transport header came with: none.
+static NO_PARAM_HEADERS: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
 
 /// The issuer of a principal a client key names: the gateway itself. No
 /// URL, so no identity provider's issuer can be it.
@@ -41,8 +129,7 @@ pub struct IssuedKey {
 /// records, holding its roles. Found by the token's SHA-256, compared in
 /// constant time.
 pub fn issued(keys: &[IssuedKey], token: &str) -> Option<Principal> {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(token.as_bytes());
+    let digest = key_digest(token);
     let key = keys
         .iter()
         .find(|key| mcpdef_auth::same(&digest, &key.digest))?;
@@ -53,6 +140,12 @@ pub fn issued(keys: &[IssuedKey], token: &str) -> Option<Principal> {
         client_id: None,
         issuer: GATEWAY_ISSUER.to_string(),
     })
+}
+
+/// The SHA-256 a client key `token` is issued under.
+pub fn key_digest(token: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.as_bytes()).into()
 }
 
 /// What a call's audit records say of who made it, and what its RBAC gate
@@ -73,6 +166,13 @@ pub(crate) struct Who<'c> {
     /// The records' `trace_id` and `parent_id`: the trace the request was
     /// part of, and the caller's span in it.
     pub(crate) trace: Option<(String, String)>,
+    /// The `Mcp-Param-*` headers its upstream is sent as they came
+    /// ([`Caller::param_headers`]).
+    pub(crate) param_headers: &'c HeaderMap,
+    /// Where a call's own messages go ([`Caller::along`]).
+    pub(crate) along: Option<&'c Along>,
+    /// What says the caller gave up on its call ([`Caller::cancel`]).
+    pub(crate) cancel: Option<&'c Cancellation>,
     subject: Subject<'c>,
 }
 
@@ -107,6 +207,9 @@ impl<'c> Who<'c> {
             actor,
             peer: caller.peer.map(|addr| addr.to_string()),
             trace: caller.trace.clone(),
+            param_headers: &caller.param_headers,
+            along: caller.along.as_ref(),
+            cancel: caller.cancel.as_ref(),
             subject,
         }
     }
@@ -119,6 +222,9 @@ impl<'c> Who<'c> {
             actor: None,
             peer: None,
             trace: None,
+            param_headers: &NO_PARAM_HEADERS,
+            along: None,
+            cancel: None,
             subject: Subject::None,
         }
     }
@@ -162,6 +268,7 @@ mod tests {
             certificate: Some("spiffe://acme/ci/bot".into()),
             peer: Some("203.0.113.7:51234".parse().unwrap()),
             trace: Some(trace.clone()),
+            ..Caller::default()
         };
         let who = Who::of(&both, || unreachable!());
         assert_eq!(who.agent, "sub:alice");

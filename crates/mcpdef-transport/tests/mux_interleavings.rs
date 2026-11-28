@@ -100,8 +100,9 @@ struct SlowSends {
 #[async_trait]
 impl Transport for SlowSends {
     async fn send(&mut self, msg: Message) -> Result<(), TransportError> {
-        // An answer to a request of the upstream's own belongs to no call.
-        if msg.is_response() {
+        // An answer to a request of the upstream's own belongs to no call, and
+        // a cancellation to the call it names, already sent.
+        if msg.is_response() || msg.is_notification() {
             return self.inner.send(msg).await;
         }
         let i = msg.params.as_ref().unwrap()["i"].as_u64().unwrap() as usize;
@@ -127,6 +128,9 @@ impl Transport for SlowSends {
 struct Log {
     /// The private ids requests arrived under, in arrival order.
     ids: Vec<Id>,
+    /// The private ids cancellations named, for calls whose caller stopped
+    /// waiting.
+    cancelled: Vec<Id>,
     /// Calls whose request arrived.
     received: Vec<usize>,
     /// Calls the upstream has answered.
@@ -165,6 +169,20 @@ async fn mock(
                     log.lock().unwrap().answers.push(request);
                     continue;
                 }
+                if request.method() == Some("notifications/cancelled") {
+                    let named: Id =
+                        serde_json::from_value(request.params.unwrap()["requestId"].clone())
+                            .unwrap();
+                    let mut log = log.lock().unwrap();
+                    // A cancellation may cross its call's answer on the way,
+                    // but names only a request that went up.
+                    if !log.ids.contains(&named) {
+                        log.violations
+                            .push(format!("a cancellation named {named:?}, never sent"));
+                    }
+                    log.cancelled.push(named);
+                    continue;
+                }
                 let i = request.params.as_ref().unwrap()["i"].as_u64().unwrap() as usize;
                 let id = request.id.clone().unwrap();
                 let call = &calls[i];
@@ -195,7 +213,7 @@ async fn mock(
                             let mut log = log.lock().unwrap();
                             let n = log.notifications_queued;
                             log.notifications_queued += 1;
-                            Message::notification("notifications/progress", Some(json!({ "n": n })))
+                            Message::notification("notifications/resources/updated", Some(json!({ "n": n })))
                         }
                         _ => Message::request(id.clone(), "roots/list", Some(json!({ "i": "stray" }))),
                     };
@@ -318,6 +336,12 @@ fn run(case: Case, mut calls: Vec<Call>) -> Result<(), TestCaseError> {
         prop_assert!(log.violations.is_empty(), "{:?}", log.violations);
         let distinct: HashSet<String> = log.ids.iter().map(|id| format!("{id:?}")).collect();
         prop_assert_eq!(distinct.len(), log.ids.len(), "a private id was reused");
+        let cancelled: HashSet<String> = log.cancelled.iter().map(|id| format!("{id:?}")).collect();
+        prop_assert_eq!(
+            cancelled.len(),
+            log.cancelled.len(),
+            "a call was cancelled twice"
+        );
         for (i, (call, result)) in calls.iter().zip(&results).enumerate() {
             match result {
                 Ok(reply) => {

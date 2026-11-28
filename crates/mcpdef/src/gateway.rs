@@ -25,8 +25,8 @@ use mcpdef_policy::{
 };
 use mcpdef_ratelimit::{RateDecision, RateLimiter};
 use mcpdef_transport::{
-    CallError, DownWatch, HandleOptions, ParamHeaders, RequestAuth, TlsWatch, Transport,
-    UpstreamHandle, DEFAULT_MAX_INFLIGHT,
+    Answering, Asks, CallError, DownWatch, HandleOptions, ParamHeaders, RequestAuth, TlsWatch,
+    Transport, UpstreamHandle, DEFAULT_MAX_INFLIGHT,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -36,24 +36,40 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 mod actions;
+mod ask;
 mod authorize;
+mod bridge;
 mod caller;
 mod completion;
 mod input;
+mod listen;
 mod lists;
 mod mirror;
+mod notes;
 mod prompts;
 mod reconfigure;
 mod relist;
 mod resources;
+mod subscriptions;
 mod supervise;
 pub use self::actions::Refused;
+pub(crate) use self::ask::{Boxed, InputClient, ServingInput};
+pub use self::ask::{DEFAULT_INPUT_TIMEOUT, INPUT_WAITING};
 pub use self::authorize::Authorization;
+
+/// What a config's unset `[gateway] upstream_timeout_ms` means: a call, an
+/// upstream's opening or a re-list that takes longer is failed as an audited
+/// `upstream-timeout`, so an unattended run cannot hang on one wedged
+/// upstream. Five minutes, so long-running tools fit; `0` turns the bound
+/// off. A gateway built in code has no bound until one is given.
+pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
 use self::caller::Who;
-pub use self::caller::{issued, Caller, IssuedKey};
+pub(crate) use self::caller::GATEWAY_ISSUER;
+pub use self::caller::{issued, key_digest, Caller, CancelOnDrop, Cancellation, IssuedKey};
+pub use self::listen::{Heard, Listening, DEFAULT_MAX_SUBSCRIPTIONS, RESOURCE_SUBSCRIPTIONS_MAX};
 use self::lists::Listing;
 use self::mirror::Mirroring;
-pub use self::reconfigure::{Planned, RateScope, Reconfig, Reconfigured};
+pub use self::reconfigure::{InputSettings, Planned, RateScope, Reconfig, Reconfigured};
 pub use self::supervise::{
     Connect, ConnectFuture, CredentialStatus, HealthState, LastError, LastOk, Offers, Startup,
     Supervised, TlsStatus, ToolCollision, UpstreamStatus,
@@ -152,8 +168,28 @@ struct Inner {
     /// A digest of what `tools/list` shows, changed whenever that does: what a
     /// client that can hear `notifications/tools/list_changed` is told by.
     listed: watch::Sender<u64>,
+    /// How far what `prompts/list` and `resources/list` show may have moved:
+    /// what a listen stream that asked of them is told by.
+    shown: watch::Sender<listen::Shown>,
+    /// The listen streams open, each with what ends it.
+    listeners: Mutex<listen::Listeners>,
+    /// The URIs listen streams hold, each once on its server however many
+    /// hold it, with what that server has said of it.
+    subscriptions: Mutex<subscriptions::Subscriptions>,
+    /// Set once the gateway is asked to stop: every listen stream ends with
+    /// its completion result, and a listener takes no new connection.
+    closing: watch::Sender<bool>,
     /// What inspect found lately, oldest first: the last [`FINDINGS_KEPT`].
     findings: Mutex<VecDeque<InspectFinding>>,
+    /// The client a server's request is relayed to, while one is served
+    /// ([`Gateway::serve_input`]).
+    input: RwLock<Option<Arc<dyn InputClient>>>,
+    /// A place for each request relayed to the client and waiting for its
+    /// answer: [`INPUT_WAITING`] of them.
+    input_waiting: Arc<tokio::sync::Semaphore>,
+    /// The calls parked until their 2026-07-28 clients ask again
+    /// ([`bridge`]).
+    bridge: bridge::Bridge,
 }
 
 /// One configured upstream: its health, and its connection once it has one.
@@ -290,6 +326,15 @@ struct Governance {
     served: &'static [&'static str],
     /// The client keys this gateway issued (`[[key]]`).
     keys: Arc<Vec<IssuedKey>>,
+    /// The most listen streams open at once, every caller's together
+    /// (`[gateway] max_subscriptions`).
+    max_subscriptions: usize,
+    /// What a 2025-11-25 server may ask MCPdef's client for, as it is told at
+    /// `initialize` (`[gateway] input_capabilities`): `{}` for nothing.
+    input_capabilities: Arc<serde_json::Value>,
+    /// How long a request relayed to the client waits for its answer
+    /// (`[gateway] input_timeout_ms`).
+    input_timeout: Duration,
 }
 
 /// Where a call to a listed tool name goes: an upstream, and the tool's name
@@ -590,8 +635,12 @@ impl Gateway {
             metrics: None,
             served: WireMode::default().served(),
             keys: Arc::default(),
+            max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+            input_capabilities: Arc::new(serde_json::json!({})),
+            input_timeout: DEFAULT_INPUT_TIMEOUT,
         };
         let listed = watch::channel(listed_digest(&governance)).0;
+        let shown = watch::channel(listen::Shown::of(&governance)).0;
         Gateway {
             inner: Arc::new(Inner {
                 governance: ArcSwap::from_pointee(governance),
@@ -604,7 +653,14 @@ impl Gateway {
                 reconfiguring: tokio::sync::Mutex::new(()),
                 routes: Mutex::default(),
                 listed,
+                shown,
+                listeners: Mutex::default(),
+                subscriptions: Mutex::default(),
+                closing: watch::channel(false).0,
                 findings: Mutex::default(),
+                input: RwLock::new(None),
+                input_waiting: Arc::new(tokio::sync::Semaphore::new(INPUT_WAITING)),
+                bridge: bridge::Bridge::new(),
             }),
         }
     }
@@ -626,6 +682,11 @@ impl Gateway {
             *digest = now;
             moved
         });
+        // And whether what decides `prompts/list` or `resources/list` did, the
+        // same way.
+        self.inner
+            .shown
+            .send_if_modified(|shown| shown.follow(&self.inner.governance.load()));
     }
 
     /// A watch that changes each time what `tools/list` shows does: an
@@ -702,9 +763,49 @@ impl Gateway {
     }
 
     /// Take `keys` from now on, in place of the keys taken before: a reload's.
+    /// A listen stream whose caller came with a key no longer issued ends,
+    /// with its completion result.
     pub fn set_keys(&self, keys: Vec<IssuedKey>) {
         let keys = Arc::new(keys);
+        // Under the lock streams are let in by. Each stream whose key goes is
+        // ended before the keys are published, while its key is still issued,
+        // so that it is told of nothing that changed after the key went; and
+        // no stream comes in with that key meanwhile.
+        let listeners = lock(&self.inner.listeners);
+        self.end_revoked(&listeners, &keys);
         self.govern(|g| g.keys = Arc::clone(&keys));
+    }
+
+    /// Open at most `max` listen streams at once, every caller's together
+    /// (`[gateway] max_subscriptions`). A stream open past a lower cap stays
+    /// open.
+    pub fn with_max_subscriptions(self, max: usize) -> Self {
+        self.set_max_subscriptions(max);
+        self
+    }
+
+    /// [`with_max_subscriptions`](Self::with_max_subscriptions), on a
+    /// gateway already serving, as a reload sets it.
+    pub fn set_max_subscriptions(&self, max: usize) {
+        // Under the lock streams are let in by: each is let in wholly under
+        // the cap before this one, or wholly under this one.
+        let _letting_in = lock(&self.inner.listeners);
+        self.govern(|g| g.max_subscriptions = max);
+    }
+
+    /// Stop: every listen stream ends with its completion result, and a
+    /// listener serving this gateway takes no new connection, and ends once
+    /// the requests it has answered.
+    pub fn shut_down(&self) {
+        self.inner.closing.send_replace(true);
+    }
+
+    /// Done once the gateway is asked to stop ([`shut_down`](Self::shut_down)).
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut closing = self.inner.closing.subscribe();
+        async move {
+            let _ = closing.wait_for(|closing| *closing).await;
+        }
     }
 
     /// The caller a client key this gateway issued names, if `token` is
@@ -856,7 +957,7 @@ impl Gateway {
         options: UpstreamOptions,
     ) -> Result<()> {
         let id = id.into();
-        let client = Arc::clone(&self.inner.client_info);
+        let client = self.introduction(&id);
         let budget = self.opening_budget(options.spec);
         let listed = open_within(&id, &mut *transport, options.spec, &client, &budget).await?;
         let opened = self.admit(&id, transport, listed, options).await;
@@ -878,6 +979,16 @@ impl Gateway {
         self.watch_tools(&id, opened);
         self.watch_unsupervised(id, health, &tenure, watch);
         Ok(())
+    }
+
+    /// What MCPdef says of itself to upstream `id`, opening now, and what
+    /// answers the requests it sends its client meanwhile.
+    fn introduction(&self, id: &str) -> Introduction {
+        Introduction {
+            client: Arc::clone(&self.inner.client_info),
+            capabilities: Arc::clone(&self.inner.governance.load().input_capabilities),
+            asks: Some(self.asks_for(id)),
+        }
     }
 
     /// How long an opening may take, from `upstream_timeout_ms` as it stands.
@@ -937,6 +1048,9 @@ impl Gateway {
                 trip_after: options.trip_after,
             },
         );
+        // A 2025-11-25 server's requests to its client are the gateway's to
+        // answer: relayed to the client, or refused.
+        handle.ask_with(self.asks_for(id));
         Opened {
             upstream: Arc::new(Upstream {
                 handle,
@@ -1351,13 +1465,32 @@ impl Gateway {
         // names no era is answered as legacy, which is how the listener serves it.
         let era = WireModel::of(&msg).unwrap_or(WireModel::Legacy);
 
-        match method.as_str() {
+        let mut answer = self.dispatch(g, id, msg, &method, &who, era).await?;
+        // Every result a 2026-07-28 client gets says what it is, the ones a
+        // legacy server relayed and the ones the gateway wrote itself among
+        // them; a legacy client's are as they were.
+        if era == WireModel::Modern {
+            if let Some(answer) = answer.as_mut() {
+                wire::mark_complete(answer);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Answer one request, `msg`, by its `method`.
+    async fn dispatch(
+        &self,
+        g: &Governance,
+        id: Id,
+        msg: Message,
+        method: &str,
+        who: &Who<'_>,
+        era: WireModel,
+    ) -> Result<Option<Message>> {
+        match method {
             method::INITIALIZE => Ok(Some(self.handle_initialize(g, id, &msg))),
             method::TOOLS_LIST => Ok(Some(handle_tools_list(g, id, era))),
-            method::TOOLS_CALL => self
-                .handle_tools_call(g, id, msg, &who, era)
-                .await
-                .map(Some),
+            method::TOOLS_CALL => self.handle_tools_call(g, id, msg, who, era).await.map(Some),
             method::PING => Ok(Some(Message::result(id, serde_json::json!({})))),
             method::SERVER_DISCOVER => Ok(Some(handle_discover(g, id))),
             method::RESOURCES_LIST => Ok(Some(
@@ -1367,24 +1500,21 @@ impl Gateway {
                 self.handle_list(g, id, &msg, era, Listing::Templates).await,
             )),
             method::RESOURCES_READ => {
-                Ok(Some(self.handle_resource_read(g, id, msg, &who, era).await))
+                Ok(Some(self.handle_resource_read(g, id, msg, who, era).await))
             }
             method::PROMPTS_LIST => Ok(Some(
                 self.handle_list(g, id, &msg, era, Listing::Prompts).await,
             )),
-            method::PROMPTS_GET => Ok(Some(self.handle_prompt_get(g, id, msg, &who, era).await)),
-            method::COMPLETION_COMPLETE => {
-                Ok(Some(self.handle_completion(g, id, msg, &who, era).await))
-            }
+            method::PROMPTS_GET => Ok(Some(self.handle_prompt_get(g, id, msg, who, era).await)),
+            method::COMPLETION_COMPLETE => Ok(Some(self.handle_completion(g, id, msg, who).await)),
             // No server→client stream carries updates, so a subscription
             // could never be kept; the gateway does not advertise one.
             method::RESOURCES_SUBSCRIBE | method::RESOURCES_UNSUBSCRIBE => Ok(Some(
-                self.refuse(g, id, &method, &who, SUBSCRIPTIONS_REFUSED)
-                    .await,
+                self.refuse(g, id, method, who, SUBSCRIPTIONS_REFUSED).await,
             )),
             // Fail closed: what the gateway neither answers nor routes goes
             // nowhere. Before, it went to the first server, ungoverned.
-            _ => Ok(Some(self.refuse(g, id, &method, &who, NOT_SERVED).await)),
+            _ => Ok(Some(self.refuse(g, id, method, who, NOT_SERVED).await)),
         }
     }
 
@@ -1420,9 +1550,10 @@ impl Gateway {
 /// What the gateway offers a client: tools always, resources or prompts when
 /// some server's allowlist exposes any, and completions when there is a
 /// prompt or a resource template to complete. It offers no `subscribe`, and
-/// no `listChanged` of its own: the stdio server adds `tools.listChanged` to
-/// the `initialize` it answers, being the one transport that can send the
-/// notification (see [`serve_stdio_on`](crate::serve_stdio_on)).
+/// no `listChanged` here: a 2025-11-25 client is told of a change only over
+/// stdio, whose server adds `tools.listChanged` to the `initialize` it
+/// answers (see [`serve_stdio_on`](crate::serve_stdio_on)), and a 2026-07-28
+/// one on a listen stream, which `server/discover` offers ([`listened`]).
 fn capabilities(g: &Governance) -> serde_json::Value {
     let mut capabilities = serde_json::json!({ "tools": {} });
     if g.policy.exposes_resources() {
@@ -1472,7 +1603,7 @@ fn handle_discover(g: &Governance, id: Id) -> Message {
         serde_json::json!({
             "resultType": "complete",
             "supportedVersions": g.served,
-            "capabilities": capabilities(g),
+            "capabilities": listened(g, capabilities(g)),
             "_meta": meta,
             "instructions": "Tool calls through this gateway are governed: an \
                 allow-list, an argument policy, a tool-definition pin and a rate limit \
@@ -1483,6 +1614,69 @@ fn handle_discover(g: &Governance, id: Id) -> Message {
             "cacheScope": CACHE_SCOPE,
         }),
     )
+}
+
+/// What a 2026-07-28 client is offered under `g`: [`capabilities`], each
+/// list saying it is told of on a `subscriptions/listen` stream
+/// (`listChanged`), and resources that a listen's `resourceSubscriptions` is
+/// honoured for a URI whose server tells of it changing (`subscribe`), while
+/// some server whose allowlist shows resources does. A listen honours a URI
+/// only on such a server, so with none, it would honour none.
+fn listened(g: &Governance, mut capabilities: serde_json::Value) -> serde_json::Value {
+    let subscribe = g.upstreams.iter().any(|slot| {
+        g.policy.resources(&slot.id).is_some()
+            && slot.conn.as_deref().is_some_and(subscriptions::tells)
+    });
+    for kind in ["tools", "prompts", "resources"] {
+        if let Some(offered) = capabilities.get_mut(kind).and_then(|c| c.as_object_mut()) {
+            offered.insert("listChanged".into(), true.into());
+            if kind == "resources" && subscribe {
+                offered.insert("subscribe".into(), true.into());
+            }
+        }
+    }
+    capabilities
+}
+
+/// The gates a request passes before its rate limit: the policy rules, then
+/// RBAC. What denies it, if one does. A resource subscription is judged by
+/// these alone: it is not a read, and the client's reads are limited as it
+/// makes them.
+fn judge(
+    g: &Governance,
+    who: &Who<'_>,
+    server: &str,
+    target: Target<'_>,
+    args: &serde_json::Value,
+) -> Option<Decision> {
+    if !g.policy_rules.is_empty() {
+        let dec = g.policy_rules.evaluate(&PolicyContext {
+            agent: &who.agent,
+            server,
+            target,
+            args,
+        });
+        if !dec.is_allow() {
+            return Some(dec);
+        }
+    }
+    let grants = g
+        .rbac
+        .as_ref()
+        .and_then(|rbac| Some((rbac, who.grants(rbac)?)));
+    if let Some((rbac, grants)) = grants {
+        let subjects = grants.into_iter();
+        let dec = match target {
+            Target::Tool(tool) => rbac.decide(subjects, server, tool),
+            Target::Resource(uri) => rbac.decide_resource(subjects, server, uri),
+            Target::Prompt(name) => rbac.decide_prompt(subjects, server, name),
+            Target::Template(template) => rbac.decide_template(subjects, server, template),
+        };
+        if !dec.is_allow() {
+            return Some(dec);
+        }
+    }
+    None
 }
 
 /// The tools `tools/list` shows, in order: each with its server and the name
@@ -1863,33 +2057,124 @@ impl Gateway {
 
         // Allowed: forward to the owning upstream, bounded by the per-call timeout.
         // One that is down fails the call at once. A retry's `inputResponses`
-        // and `requestState` go with the rest of the params.
+        // and `requestState` go with the rest of the params, unless MCPdef
+        // made the state: then the call it continues answers it ([`bridge`]).
         let offered = wire::input_capabilities(&msg);
         let outcome = match &slot.conn {
             Some(up) => {
-                let mut params = msg.params.clone();
-                if let Some(params) = params.as_mut().and_then(|p| p.as_object_mut()) {
-                    if requested != tool {
-                        params.insert("name".into(), serde_json::Value::from(tool.as_str()));
+                let timeout = g.upstream_timeout;
+                let waiter = || bridge::Waiter {
+                    id: &id,
+                    server: &server_id,
+                    tool: &tool,
+                    arguments: bridge::arguments_of(&msg),
+                    offered: &offered,
+                    started,
+                    attrs: attrs(),
+                };
+                let waited = if let Some(state) = bridge::retried(&msg, era, up.era) {
+                    let responses = msg.params.as_ref().and_then(|p| p.get("inputResponses"));
+                    let waiter = waiter();
+                    match self.resume(who, state, &server_id, &tool, &waiter.arguments, responses) {
+                        Ok(running) => self.bridge(g, who, waiter, running).await,
+                        Err(why) => {
+                            let dec = Decision::Deny {
+                                rule: input::INPUT_REQUIRED.into(),
+                                reason: format!(
+                                    "the retry of tool '{tool}' on '{server_id}' is refused: {why}"
+                                ),
+                            };
+                            self.audit_with(
+                                g,
+                                who,
+                                &dec,
+                                Some(method::TOOLS_CALL),
+                                Some(&tool),
+                                &server_id,
+                                started,
+                                attrs(),
+                            )
+                            .await;
+                            return Ok(Message::error(
+                                id,
+                                wire::error_code::INVALID_PARAMS,
+                                format!("MCPdef denied: {}", deny_reason(&dec)),
+                            ));
+                        }
                     }
-                    if transformed.changed {
-                        // The result pass judges the call by them too.
-                        let sent = if g.policy_rules.transforms_results() {
-                            args.clone()
-                        } else {
-                            std::mem::take(&mut args)
+                } else {
+                    let mut params = msg.params.clone();
+                    if let Some(params) = params.as_mut().and_then(|p| p.as_object_mut()) {
+                        if requested != tool {
+                            params.insert("name".into(), serde_json::Value::from(tool.as_str()));
+                        }
+                        if transformed.changed {
+                            // The result pass judges the call by them too.
+                            let sent = if g.policy_rules.transforms_results() {
+                                args.clone()
+                            } else {
+                                std::mem::take(&mut args)
+                            };
+                            params.insert("arguments".into(), sent);
+                        }
+                    }
+                    let mut req = Message::request(id.clone(), method::TOOLS_CALL, params);
+                    up.stamp_offering(&mut req, &self.inner.client_info, &offered);
+                    // With the client's `Mcp-Param-*` headers no annotation
+                    // names, which a 2026-07-28 upstream over HTTP is sent as they
+                    // came, and, for a client that can hear them, the call's own
+                    // messages on their way to it as it runs.
+                    let along = notes::notes_for(g.inspect.as_ref(), who.along, &server_id, &tool);
+                    if bridge::bridges(era, up.era, &offered, &g.input_capabilities) {
+                        // A 2025-11-25 server may ask this 2026-07-28 client
+                        // something while the call runs: the call runs on its own,
+                        // so that it can wait for the client to ask again.
+                        let running = bridge::Running::start(
+                            &up.handle,
+                            req,
+                            timeout,
+                            who.param_headers.clone(),
+                            along,
+                        );
+                        self.bridge(g, who, waiter(), running).await
+                    } else {
+                        let call = up.handle.call_along(req, timeout, who.param_headers, along);
+                        bridge::Bridged::waited(call, who.cancel).await
+                    }
+                };
+                match waited {
+                    bridge::Bridged::Answered(answered) => answered
+                        .inspect(|_| slot.answered(up))
+                        .map_err(|error| slot.failure(&error, &tool, timeout)),
+                    // Its upstream asks the client something first.
+                    bridge::Bridged::Asks(interim) => return Ok(interim),
+                    // A caller that gives up stops the call, and its upstream
+                    // is told as the call drops, in the way its revision
+                    // cancels: one that gave up before the call went up never
+                    // sends it. The record says what the gates decided, and
+                    // that the client went away.
+                    bridge::Bridged::Cancelled => {
+                        let attrs = Attrs {
+                            rule: Some(CANCELLED.into()),
+                            ..attrs()
                         };
-                        params.insert("arguments".into(), sent);
+                        self.audit_with(
+                            g,
+                            who,
+                            &decision,
+                            Some(method::TOOLS_CALL),
+                            Some(&tool),
+                            &server_id,
+                            started,
+                            attrs,
+                        )
+                        .await;
+                        return Ok(Message::tool_error_result(
+                            id,
+                            "MCPdef: the client cancelled the call".to_string(),
+                        ));
                     }
                 }
-                let mut req = Message::request(id.clone(), method::TOOLS_CALL, params);
-                up.stamp_offering(&mut req, &self.inner.client_info, &offered);
-                let timeout = g.upstream_timeout;
-                up.handle
-                    .call(req, timeout)
-                    .await
-                    .inspect(|_| slot.answered(up))
-                    .map_err(|error| slot.failure(&error, &tool, timeout))
             }
             // It never opened, so there is nothing to send the call to.
             None => Err(slot.down(None)),
@@ -2109,32 +2394,8 @@ impl Gateway {
         args: &serde_json::Value,
         bucket: Bucket,
     ) -> Option<Decision> {
-        if !g.policy_rules.is_empty() {
-            let dec = g.policy_rules.evaluate(&PolicyContext {
-                agent: &who.agent,
-                server,
-                target,
-                args,
-            });
-            if !dec.is_allow() {
-                return Some(dec);
-            }
-        }
-        let grants = g
-            .rbac
-            .as_ref()
-            .and_then(|rbac| Some((rbac, who.grants(rbac)?)));
-        if let Some((rbac, grants)) = grants {
-            let subjects = grants.into_iter();
-            let dec = match target {
-                Target::Tool(tool) => rbac.decide(subjects, server, tool),
-                Target::Resource(uri) => rbac.decide_resource(subjects, server, uri),
-                Target::Prompt(name) => rbac.decide_prompt(subjects, server, name),
-                Target::Template(template) => rbac.decide_template(subjects, server, template),
-            };
-            if !dec.is_allow() {
-                return Some(dec);
-            }
+        if let Some(dec) = judge(g, who, server, target, args) {
+            return Some(dec);
         }
         let limited = self.inner.rate_limiter.load().as_ref().and_then(|rl| {
             let mut rl = lock(rl);
@@ -2512,6 +2773,11 @@ fn clip(text: &str, max: usize) -> &str {
 /// passed on.
 const SECRET_REDACTED: &str = "secret-redacted";
 
+/// The rule an allowed call is recorded under when its caller gave up on it
+/// before its answer, as decision D2 has it: the record still says what the
+/// gates decided.
+const CANCELLED: &str = "cancelled";
+
 /// What inspect makes of a result.
 enum Inspected {
     /// Nothing found, or inspect is off.
@@ -2857,12 +3123,19 @@ async fn open_within(
     id: &str,
     transport: &mut dyn Transport,
     spec: SpecSetting,
-    client: &serde_json::Value,
+    client: &Introduction,
     budget: &Budget,
 ) -> Result<Listed> {
+    // What it asks its client while it opens is answered, so that it does not
+    // wait on it: by the transport itself where it reads what the server says
+    // while it sends, and otherwise as the opening reads it.
+    if let Some(asks) = &client.asks {
+        transport.ask_with(Arc::clone(asks));
+    }
+    let mut opening = Answering::new(transport, client.asks.clone());
     // Bound the opening by the per-call upstream timeout, so a wedged upstream
     // fails its start instead of hanging it.
-    let open = open_upstream(id, transport, spec, client);
+    let open = open_upstream(id, &mut opening, spec, client);
     match budget.limit {
         Some(limit) => tokio::time::timeout(limit, open).await.map_err(|_| {
             anyhow!(
@@ -2883,6 +3156,30 @@ fn client_info() -> serde_json::Value {
     serde_json::json!({ "name": "mcpdef", "version": env!("CARGO_PKG_VERSION") })
 }
 
+/// What MCPdef says of itself to an upstream as it opens it: its name and
+/// version, on every request to a 2026-07-28 one, and, to a 2025-11-25 one
+/// at `initialize`, what that server may ask MCPdef's client for. And what
+/// answers what the server asks its client while it opens ([`Answering`]): as
+/// it will be once it serves, or, with none, as the transport refuses it.
+#[derive(Clone)]
+struct Introduction {
+    client: Arc<serde_json::Value>,
+    capabilities: Arc<serde_json::Value>,
+    asks: Option<Asks>,
+}
+
+impl Introduction {
+    /// MCPdef with no client a server could ask for anything: what
+    /// `mcpdef pin` and `mcpdef diff-tools` say, which relay nothing.
+    fn alone() -> Self {
+        Introduction {
+            client: Arc::new(client_info()),
+            capabilities: Arc::new(serde_json::json!({})),
+            asks: None,
+        }
+    }
+}
+
 /// List an upstream's tools in whatever era its `spec` names.
 ///
 /// What `mcpdef pin` and `mcpdef diff-tools` need: the same opening the gateway
@@ -2894,7 +3191,8 @@ pub async fn list_tools_speaking(
     transport: &mut dyn Transport,
     spec: SpecSetting,
 ) -> Result<Vec<serde_json::Value>> {
-    open_upstream(id, transport, spec, &client_info())
+    let mut opening = Answering::new(transport, None);
+    open_upstream(id, &mut opening, spec, &Introduction::alone())
         .await
         .map(|listed| listed.tools)
 }
@@ -2968,7 +3266,11 @@ enum Opening {
 ///
 /// The era is a property of the server, not of a request, so it is resolved once
 /// here and kept for the life of the connection.
-async fn probe_opening(id: &str, transport: &mut dyn Transport) -> Result<Opening> {
+async fn probe_opening(
+    id: &str,
+    transport: &mut dyn Transport,
+    capabilities: &serde_json::Value,
+) -> Result<Opening> {
     // Its own id, never `Id::Num(0)`. The probe gives up after `PROBE_TIMEOUT`
     // but the upstream may answer later, and a late reply read as the answer to
     // a different opening request fails startup with a diagnosis about the wrong
@@ -2987,7 +3289,7 @@ async fn probe_opening(id: &str, transport: &mut dyn Transport) -> Result<Openin
             .send(Message::request(
                 probe_id.clone(),
                 method::INITIALIZE,
-                Some(initialize_params()),
+                Some(initialize_params(capabilities)),
             ))
             .await?;
         recv_response(transport, &probe_id).await
@@ -3029,14 +3331,16 @@ async fn open_upstream(
     id: &str,
     transport: &mut dyn Transport,
     setting: SpecSetting,
-    client: &serde_json::Value,
+    introduction: &Introduction,
 ) -> Result<Listed> {
+    let client = &*introduction.client;
+    let capabilities = &*introduction.capabilities;
     // A pin opens the way the config says. `auto` asks first — and the asking is
     // an `initialize`, so on the legacy path the probe hands back the handshake
     // reply it already has rather than leaving a second one to be sent.
     let (spec, hello) = match setting.pinned() {
         Some(spec) => (spec, None),
-        None => match probe_opening(id, transport).await? {
+        None => match probe_opening(id, transport, capabilities).await? {
             Opening::Legacy { hello } => (UpstreamSpec::V20251125, Some(hello)),
             Opening::Modern => (UpstreamSpec::V20260728, None),
         },
@@ -3045,7 +3349,7 @@ async fn open_upstream(
     if spec.era() == WireModel::Legacy {
         let hello = match hello {
             Some(hello) => hello,
-            None => initialize(transport).await?,
+            None => initialize(transport, capabilities).await?,
         };
         let offers = Offers::of(hello.result.as_ref());
         let (tools, changed) = finish_handshake(transport, hello).await?;
@@ -3122,17 +3426,21 @@ pub async fn handshake_list(transport: &mut dyn Transport) -> Result<Vec<serde_j
 /// [`handshake_list`], and whether the upstream said its tools changed while
 /// they were listed.
 async fn handshake(transport: &mut dyn Transport) -> Result<(Vec<serde_json::Value>, bool)> {
-    let hello = initialize(transport).await?;
+    let hello = initialize(transport, &serde_json::json!({})).await?;
     finish_handshake(transport, hello).await
 }
 
-/// Send `initialize`, and return the reply, which [`finish_handshake`] takes.
-async fn initialize(transport: &mut dyn Transport) -> Result<Message> {
+/// Send `initialize`, saying the server may ask MCPdef's client for
+/// `capabilities`, and return the reply, which [`finish_handshake`] takes.
+async fn initialize(
+    transport: &mut dyn Transport,
+    capabilities: &serde_json::Value,
+) -> Result<Message> {
     transport
         .send(Message::request(
             Id::Num(0),
             method::INITIALIZE,
-            Some(initialize_params()),
+            Some(initialize_params(capabilities)),
         ))
         .await?;
     let hello = recv_response(transport, &Id::Num(0)).await?;
@@ -3145,15 +3453,17 @@ async fn initialize(transport: &mut dyn Transport) -> Result<Message> {
     Ok(hello)
 }
 
-/// The `initialize` params, in one place.
+/// The `initialize` params, in one place, saying the server may ask MCPdef's
+/// client for `capabilities`: what `[gateway] input_capabilities` names, `{}`
+/// where nothing is relayed.
 ///
 /// [`handshake_list`] and the `spec = "auto"` probe must send the *same*
 /// `initialize`, because on the probed path the one is standing in for the
 /// other. Two literals would drift.
-fn initialize_params() -> serde_json::Value {
+fn initialize_params(capabilities: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "protocolVersion": wire::SPEC_2025_11_25,
-        "capabilities": {},
+        "capabilities": capabilities,
         "clientInfo": { "name": "mcpdef", "version": env!("CARGO_PKG_VERSION") }
     })
 }

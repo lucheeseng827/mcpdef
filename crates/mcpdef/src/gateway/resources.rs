@@ -254,7 +254,7 @@ impl Gateway {
     /// one whose tool result linked it, else the first in config order whose
     /// allowlist takes it. A remembered server whose allowlist no longer takes
     /// the URI, after a reload, is passed over.
-    fn route_resource(&self, g: &Governance, uri: &Uri) -> Option<usize> {
+    pub(super) fn route_resource(&self, g: &Governance, uri: &Uri) -> Option<usize> {
         let allows = |index: usize| {
             g.policy
                 .resources(&g.upstreams[index].id)

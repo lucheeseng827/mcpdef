@@ -65,13 +65,14 @@
 //! record is still written.
 
 use crate::config::ClientAuthMode;
-use crate::gateway::Caller;
+use crate::gateway::{key_digest, Caller, Cancellation, Heard, Listening};
 use crate::tls::client_auth::Presented;
 use crate::tls::{TlsListener, TlsSlot};
 use crate::{Config, Gateway};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use axum::{
+    body::Body,
     extract::connect_info::{ConnectInfo, Connected},
     extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
@@ -82,16 +83,18 @@ use axum::{
 };
 use mcpdef_auth::{AuthError, Principal, Verifier};
 use mcpdef_core::wire::{self, validate_headers, WireError, WireMode, WireModel};
-use mcpdef_core::{Id, Message};
+use mcpdef_core::{method, Id, Message};
 use mcpdef_transport::{fetch_text, EgressPolicy, TlsSettings};
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
+use tokio_stream::wrappers::ReceiverStream;
 
 /// Listener settings derived from `[gateway]`.
 #[derive(Debug, Clone)]
@@ -381,7 +384,8 @@ pub async fn serve_http_on(
     cfg: HttpConfig,
     auth: Option<AuthState>,
 ) -> Result<()> {
-    serve_plain(listener, router(gw, cfg, auth, None)).await
+    let closed = gw.closed();
+    serve_plain(listener, router(gw, cfg, auth, None), closed).await
 }
 
 /// [`serve_http`] behind a proxy that terminates TLS in front of it and
@@ -408,12 +412,20 @@ pub async fn serve_proxied_on(
     auth: Option<AuthState>,
     slot: TlsSlot,
 ) -> Result<()> {
-    serve_plain(listener, router(gw, cfg, auth, Some(slot))).await
+    let closed = gw.closed();
+    serve_plain(listener, router(gw, cfg, auth, Some(slot)), closed).await
 }
 
-/// Serve `app` over plain HTTP on `listener`, each request knowing its peer.
-async fn serve_plain(listener: TcpListener, app: Router) -> Result<()> {
+/// Serve `app` over plain HTTP on `listener`, each request knowing its peer,
+/// until `closed`: then it takes no new connection, and ends once each it
+/// holds has been answered.
+async fn serve_plain(
+    listener: TcpListener,
+    app: Router,
+    closed: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+        .with_graceful_shutdown(closed)
         .await
         .context("HTTP listener failed")?;
     Ok(())
@@ -442,9 +454,11 @@ pub async fn serve_https_on(
     auth: Option<AuthState>,
     tls: TlsSlot,
 ) -> Result<()> {
+    let closed = gw.closed();
     let app = router(gw, cfg, auth, Some(Arc::clone(&tls)));
     let listener = TlsListener::new(listener, tls).context("HTTPS listener")?;
     axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+        .with_graceful_shutdown(closed)
         .await
         .context("HTTPS listener failed")?;
     Ok(())
@@ -541,11 +555,20 @@ async fn handle_post(
         },
         None => None,
     };
-    let caller = Caller {
+    // A client key the gateway issued: what a reload that no longer issues
+    // it ends the caller's listen streams by.
+    let key = principal
+        .as_ref()
+        .filter(|principal| principal.issuer == crate::gateway::GATEWAY_ISSUER)
+        .and(bearer_token(&headers))
+        .map(key_digest);
+    let mut caller = Caller {
         principal,
         certificate,
         peer: Some(peer.addr),
         trace: traceparent(&headers),
+        key,
+        ..Caller::default()
     };
 
     // 5. Parse one JSON-RPC message.
@@ -568,50 +591,98 @@ async fn handle_post(
     // And a modern `tools/call`'s `Mcp-Param-{Name}` headers, by the
     // `x-mcp-header` annotations of the tool it names, as its server lists it
     // now. The gateway has them; it is asked at this moment rather than told
-    // once, because a re-list, a restart or a reload can change them.
-    if modern {
-        if let Err(e) = state
+    // once, because a re-list, a restart or a reload can change them. The
+    // ones no annotation names go upstream as they came.
+    if modern && msg.is_request() && msg.method() == Some(method::TOOLS_CALL) {
+        let forwarded = state
             .gw
             .check_param_headers(&msg, |name| param_header(&headers, name))
-        {
-            return wire_rejected(&e, msg.id.clone());
+            .and_then(|recognised| forwarded_params(&headers, &recognised));
+        match forwarded {
+            Ok(forwarded) => caller.param_headers = forwarded,
+            Err(e) => return wire_rejected(&e, msg.id.clone()),
         }
+    }
+
+    // A 2026-07-28 client's listen stream is an answer that stays open, which
+    // holds no place among the requests in flight: `max_subscriptions` caps
+    // the streams.
+    if modern && msg.is_request() && msg.method() == Some(method::SUBSCRIPTIONS_LISTEN) {
+        drop(permit);
+        return listen(&state.gw, msg, &caller, &headers, &spec_version).await;
     }
 
     // 7. Hand to the gateway, carrying who the caller is so it sets the audit
     //    identity and applies the RBAC gate. Unchanged by the wire model: both
     //    eras carry the same JSON-RPC and are governed the same.
+    //
+    //    A `tools/call` from a client that can take a stream may have things
+    //    to say before its answer: its progress, and its upstream's log
+    //    messages. The content type cannot be chosen before it is known
+    //    whether any will come, nor changed once the first byte is out, so the
+    //    answer waits for whichever comes first. The answer, and it goes out as
+    //    one JSON object, as ever; or a message for the call, and the answer is
+    //    an SSE stream that the call's answer ends.
+    //
+    //    A message can come in the same step as the answer: an HTTP upstream's
+    //    answer read at once hands on its progress as it returns. Or it can
+    //    still be on its way, through the scanner. So the answer waits, too,
+    //    for the call's channel to end: every sender on it is the call's, and
+    //    a finished call has let go of its own.
+    //
+    //    A 2026-07-28 client that closes its stream or connection mid-call
+    //    gives up on the call, which stops, upstream too, and is recorded so.
+    //    A 2025-11-25 client's call runs to its end, as ever: that revision
+    //    reads a disconnect as no cancellation. Until the answer streams, the
+    //    handler's being dropped is how a client's going shows.
+    let cancel = (modern && msg.is_request()).then(Cancellation::default);
+    caller.cancel = cancel.clone();
+    let gone = cancel.as_ref().map(Cancellation::on_drop);
+    let streams =
+        msg.is_request() && msg.method() == Some(method::TOOLS_CALL) && accepts_sse(&headers);
+    let heard = streams.then(|| {
+        let (along, heard) = mpsc::channel(crate::CALL_NOTES);
+        caller.along = Some(along);
+        heard
+    });
+    let id = msg.id.clone();
     let gw = state.gw.clone();
-    let outcome = RunToEnd::new(async move {
+    let mut call = RunToEnd::new(async move {
         let _permit = permit;
         gw.handle_from(msg, &caller).await
-    })
-    .await;
+    });
+    let outcome = match heard {
+        None => call.await,
+        Some(mut heard) => tokio::select! {
+            // A message that came before the answer streams it, even if the
+            // answer is in too.
+            biased;
+            Some(first) = heard.recv() => {
+                // From here the stream says when the client goes.
+                if let Some(gone) = gone {
+                    gone.disarm();
+                }
+                return streamed(first, heard, call, id, spec_version.as_str(), cancel);
+            }
+            outcome = &mut call => match heard.recv().await {
+                Some(first) => {
+                    if let Some(gone) = gone {
+                        gone.disarm();
+                    }
+                    let answer = std::future::ready(outcome);
+                    return streamed(first, heard, answer, id, spec_version.as_str(), None);
+                }
+                None => outcome,
+            },
+        },
+    };
+    // The call is over: there is nothing left to give up on.
+    if let Some(gone) = gone {
+        gone.disarm();
+    }
 
     match outcome {
-        // A request → a single JSON response. On the modern wire a method the
-        // gateway does not serve is `404` with its `-32601`, as the revision
-        // requires; that body is what tells it from a server with no MCP
-        // endpoint there at all.
-        Ok(Some(resp)) => {
-            let not_found = modern
-                && resp.error.as_ref().and_then(|e| e["code"].as_i64())
-                    == Some(wire::error_code::METHOD_NOT_FOUND);
-            let status = if not_found {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::OK
-            };
-            (
-                status,
-                [
-                    ("content-type", "application/json"),
-                    ("mcp-protocol-version", spec_version.as_str()),
-                ],
-                resp.to_json_line(),
-            )
-                .into_response()
-        }
+        Ok(Some(resp)) => answered(&resp, modern, &spec_version),
         // A notification → 202 Accepted, no body (per the Streamable HTTP spec).
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(e) => (
@@ -620,6 +691,266 @@ async fn handle_post(
         )
             .into_response(),
     }
+}
+
+/// A request's answer, as one JSON object. On the modern wire a method the
+/// gateway does not serve is `404` with its `-32601`, as the revision
+/// requires; that body is what tells it from a server with no MCP endpoint
+/// there at all.
+fn answered(resp: &Message, modern: bool, spec_version: &str) -> Response {
+    let not_found = modern
+        && resp.error.as_ref().and_then(|e| e["code"].as_i64())
+            == Some(wire::error_code::METHOD_NOT_FOUND);
+    let status = if not_found {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        [
+            ("content-type", "application/json"),
+            ("mcp-protocol-version", spec_version),
+        ],
+        resp.to_json_line(),
+    )
+        .into_response()
+}
+
+/// How long a listen stream may say nothing before a comment goes on it, so
+/// that nothing between the client and the gateway takes it for dead.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// A 2026-07-28 client's `subscriptions/listen`, `msg`: an SSE answer that
+/// opens with its acknowledgement and carries word of each change it asked
+/// for, with a comment after every [`KEEP_ALIVE`] of quiet. The gateway ends
+/// it with the request's completion result, as it stops or as a reload takes
+/// the caller's key away. A client that closes it ends it, and is sent
+/// nothing more.
+///
+/// A client whose `Accept` cannot take a stream is refused, `406` and
+/// `-32600`: the answer is the stream. The refusal is recorded, as the
+/// gateway's own are.
+async fn listen(
+    gw: &Gateway,
+    msg: Message,
+    caller: &Caller,
+    headers: &HeaderMap,
+    spec_version: &str,
+) -> Response {
+    let Some(id) = msg.id.clone() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    if !accepts_sse(headers) {
+        let why = "a subscriptions/listen is answered with an SSE stream, so its Accept must \
+                   take text/event-stream";
+        gw.listen_refused(&msg, caller, why).await;
+        let refusal = Message::error(
+            id,
+            wire::error_code::INVALID_REQUEST,
+            format!("MCPdef: {why}"),
+        );
+        let mut refused = answered(&refusal, true, spec_version);
+        *refused.status_mut() = StatusCode::NOT_ACCEPTABLE;
+        return refused;
+    }
+    let listening = match gw.listen(id, &msg, caller).await {
+        Ok(listening) => listening,
+        Err(refusal) => return answered(&refusal, true, spec_version),
+    };
+    let (events, body) = mpsc::channel::<Result<String, Infallible>>(1);
+    tokio::spawn(carry(listening, events, KEEP_ALIVE, DRAIN));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE.as_str(), "text/event-stream"),
+            (header::CACHE_CONTROL.as_str(), "no-cache"),
+            ("x-accel-buffering", "no"),
+            ("mcp-protocol-version", spec_version),
+        ],
+        Body::from_stream(ReceiverStream::new(body)),
+    )
+        .into_response()
+}
+
+/// How long a listen stream that is ending has to hand its client what is
+/// due on it and its completion result, while the client does not read.
+/// After that it lets go of its place among the streams, however far it
+/// got.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// One message of a listen stream, as an SSE event.
+fn sse(m: &Message) -> Result<String, Infallible> {
+    Ok(format!("event: message\ndata: {}\n\n", m.to_json_line()))
+}
+
+/// Carry `listening` to a client as SSE on `events`, a comment going out
+/// after each `quiet` with nothing else, until the gateway ends it or the
+/// client goes. A client that does not read when it ends has `drain` to take
+/// what is left (see [`send`]).
+async fn carry(
+    mut listening: Listening,
+    events: mpsc::Sender<Result<String, Infallible>>,
+    quiet: Duration,
+    drain: Duration,
+) {
+    let acknowledged = sse(&listening.acknowledged());
+    if !send(&events, acknowledged, &mut listening, drain).await {
+        return;
+    }
+    let start = tokio::time::Instant::now() + quiet;
+    let mut keep_alive = tokio::time::interval_at(start, quiet);
+    keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let event = tokio::select! {
+            heard = listening.next() => match heard {
+                Heard::Told(told) => sse(&told),
+                Heard::Ended(completion) => {
+                    let _ = tokio::time::timeout(drain, events.send(sse(&completion))).await;
+                    return;
+                }
+            },
+            _ = keep_alive.tick() => Ok(":\n\n".into()),
+            () = events.closed() => return,
+        };
+        if !send(&events, event, &mut listening, drain).await {
+            return;
+        }
+        keep_alive.reset();
+    }
+}
+
+/// Send `event` on a listen stream, unless the stream is found to end while
+/// its client does not take it. Then the client has `drain` to take it,
+/// what was due on the stream by its end and its completion result, and
+/// the stream lets go of its place after that, however far it got: one
+/// that has ended holds no place for a client that does not read. `false`
+/// once nothing more goes on it.
+async fn send(
+    events: &mpsc::Sender<Result<String, Infallible>>,
+    event: Result<String, Infallible>,
+    listening: &mut Listening,
+    drain: Duration,
+) -> bool {
+    let left = tokio::select! {
+        biased;
+        sent = events.send(event.clone()) => return sent.is_ok(),
+        () = listening.ends() => event,
+    };
+    let rest = async {
+        events.send(left).await.ok()?;
+        loop {
+            match listening.next().await {
+                Heard::Told(told) => events.send(sse(&told)).await.ok()?,
+                Heard::Ended(completion) => return events.send(sse(&completion)).await.ok(),
+            }
+        }
+    };
+    let _ = tokio::time::timeout(drain, rest).await;
+    false
+}
+
+/// Whether a client's `Accept` names `text/event-stream`, as one that can take
+/// a streamed answer must, other than with `q=0`, which says it will not take
+/// it (RFC 9110, section 12.4.2).
+fn accepts_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|range| {
+            let mut parts = range.split(';');
+            let media = parts.next().unwrap_or_default().trim();
+            let refused = |param: &str| {
+                param.split_once('=').is_some_and(|(name, q)| {
+                    name.trim().eq_ignore_ascii_case("q")
+                        && q.trim().parse::<f32>().is_ok_and(|q| q == 0.0)
+                })
+            };
+            media.eq_ignore_ascii_case("text/event-stream") && !parts.any(refused)
+        })
+}
+
+/// A call's answer as an SSE stream: `first`, each of the call's messages as
+/// it comes, and then the call's `answer`, which ends it. A message that came
+/// before the answer goes before it.
+///
+/// The call goes on in a task of its own, so that a client slow to read holds
+/// up only what it is sent: messages past the buffer are dropped, and the
+/// answer still comes. A client that leaves is sent nothing more, and gives up
+/// on the call through `cancel`, when its revision reads leaving as that.
+/// Without one, the call runs to its end and is recorded, as one answered with
+/// JSON does.
+fn streamed<A>(
+    first: Message,
+    mut heard: mpsc::Receiver<Message>,
+    answer: A,
+    id: Option<Id>,
+    spec_version: &str,
+    cancel: Option<Cancellation>,
+) -> Response
+where
+    A: Future<Output = Result<Option<Message>>> + Send + 'static,
+{
+    let mut call = tokio::spawn(answer);
+    // One event at a time: what waits for the client waits in `heard`, which
+    // holds [`crate::CALL_NOTES`] of them.
+    let (events, body) = mpsc::channel::<Result<String, Infallible>>(1);
+    tokio::spawn(async move {
+        let event = |m: &Message| Ok(format!("event: message\ndata: {}\n\n", m.to_json_line()));
+        let gone = || {
+            if let Some(cancel) = &cancel {
+                cancel.cancel();
+            }
+        };
+        if events.send(event(&first)).await.is_err() {
+            gone();
+            return;
+        }
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                Some(note) = heard.recv() => {
+                    if events.send(event(&note)).await.is_err() {
+                        gone();
+                        return;
+                    }
+                }
+                outcome = &mut call => break outcome,
+                // A client that goes while the call says nothing.
+                () = events.closed() => {
+                    gone();
+                    return;
+                }
+            }
+        };
+        while let Some(note) = heard.recv().await {
+            if events.send(event(&note)).await.is_err() {
+                return;
+            }
+        }
+        let answer = match (outcome, id) {
+            (Ok(Ok(Some(answer))), _) => answer,
+            (Ok(Err(e)), Some(id)) => Message::error(id, -32603, format!("gateway error: {e}")),
+            (Err(e), Some(id)) => Message::error(id, -32603, format!("gateway error: {e}")),
+            _ => return,
+        };
+        let _ = events.send(event(&answer)).await;
+    });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE.as_str(), "text/event-stream"),
+            (header::CACHE_CONTROL.as_str(), "no-cache"),
+            // Proxies that buffer a response, nginx among them, pass each
+            // event on as it comes.
+            ("x-accel-buffering", "no"),
+            ("mcp-protocol-version", spec_version),
+        ],
+        Body::from_stream(ReceiverStream::new(body)),
+    )
+        .into_response()
 }
 
 /// Runs a call to its end even if whoever awaits it goes away.
@@ -954,6 +1285,36 @@ fn param_header<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
         .map(|v| std::str::from_utf8(v.as_bytes()).unwrap_or("\u{fffd}"))
 }
 
+/// The `Mcp-Param-{Name}` headers in `headers` that no name in `recognised`
+/// is, the ones a tool's annotations make: "Intermediate servers that do not
+/// recognize an `Mcp-Param-{Name}` header MUST forward it and otherwise
+/// ignore it." Past [`wire::MAX_FORWARDED_PARAM_HEADERS`] of them, or
+/// [`wire::MAX_FORWARDED_PARAM_BYTES`] of their names and values, the request
+/// is refused rather than any left out.
+fn forwarded_params(headers: &HeaderMap, recognised: &[String]) -> Result<HeaderMap, WireError> {
+    let mut forwarded = HeaderMap::new();
+    let mut bytes = 0;
+    for (name, value) in headers {
+        let named = name.as_str();
+        if named.starts_with(wire::header::PARAM_PREFIX) && !recognised.iter().any(|r| r == named) {
+            bytes += named.len() + value.len();
+            forwarded.append(name.clone(), value.clone());
+        }
+    }
+    if forwarded.len() > wire::MAX_FORWARDED_PARAM_HEADERS
+        || bytes > wire::MAX_FORWARDED_PARAM_BYTES
+    {
+        return Err(WireError::TooManyParamHeaders(format!(
+            "the call carries {} `Mcp-Param-*` headers its tool's annotations do not name, \
+             {bytes} bytes of names and values: MCPdef forwards at most {} of them, and {} bytes",
+            forwarded.len(),
+            wire::MAX_FORWARDED_PARAM_HEADERS,
+            wire::MAX_FORWARDED_PARAM_BYTES
+        )));
+    }
+    Ok(forwarded)
+}
+
 /// Render a wire rejection as the revision defines it: the HTTP status it names,
 /// and a JSON-RPC error body carrying the code and, for an unsupported version,
 /// the `data.supported` list a client retries against.
@@ -969,6 +1330,104 @@ fn wire_rejected(e: &WireError, id: Option<Id>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_quiet_listen_stream_is_kept_alive_with_a_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = mcpdef_audit::Ledger::open(dir.path().join("audit.log")).unwrap();
+        let gw = Gateway::new(mcpdef_policy::Policy::new(), ledger, "agent:test");
+        let msg = Message::request(
+            Id::Num(1),
+            method::SUBSCRIPTIONS_LISTEN,
+            Some(serde_json::json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+                "notifications": { "toolsListChanged": true },
+            })),
+        );
+        let listening = gw
+            .listen(Id::Num(1), &msg, &Caller::default())
+            .await
+            .unwrap();
+        let (events, mut body) = mpsc::channel(1);
+        tokio::spawn(carry(listening, events, Duration::from_millis(20), DRAIN));
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(10), body.recv()).await;
+            read.push(event.unwrap().unwrap().unwrap());
+        }
+        assert!(
+            read[0].contains(method::SUBSCRIPTIONS_ACKNOWLEDGED),
+            "{read:?}"
+        );
+        assert_eq!(read[1..], [":\n\n", ":\n\n"]);
+        // Still a stream the gateway can end: its completion result, then
+        // nothing, all within one deadline.
+        gw.shut_down();
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut last = String::new();
+            while let Some(event) = body.recv().await {
+                last = event.unwrap();
+            }
+            last
+        });
+        let last = drained.await.expect("the stream ends");
+        assert!(last.contains("\"resultType\":\"complete\""), "{last}");
+    }
+
+    #[tokio::test]
+    async fn an_ended_stream_whose_client_does_not_read_lets_go_of_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = mcpdef_audit::Ledger::open(dir.path().join("audit.log")).unwrap();
+        let gw = Gateway::new(mcpdef_policy::Policy::new(), ledger, "agent:test");
+        let msg = Message::request(
+            Id::Num(1),
+            method::SUBSCRIPTIONS_LISTEN,
+            Some(serde_json::json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+                "notifications": { "toolsListChanged": true },
+            })),
+        );
+        let listening = gw
+            .listen(Id::Num(1), &msg, &Caller::default())
+            .await
+            .unwrap();
+        // Its client reads nothing: the acknowledgement fills what may wait
+        // for it, and a comment waits behind that.
+        let (events, _body) = mpsc::channel(1);
+        let quiet = Duration::from_millis(10);
+        let carried = tokio::spawn(carry(listening, events, quiet, Duration::from_millis(100)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(gw.listening(), 1);
+        // Ended, it has a while for its client to take what is left, and
+        // then gives its place back.
+        gw.shut_down();
+        tokio::time::timeout(Duration::from_secs(10), carried)
+            .await
+            .expect("the stream lets go")
+            .unwrap();
+        assert_eq!(gw.listening(), 0);
+    }
+
+    #[test]
+    fn a_stream_is_for_a_client_whose_accept_names_one_it_will_take() {
+        let accepts = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::ACCEPT, value.parse().unwrap());
+            }
+            accepts_sse(&headers)
+        };
+        assert!(accepts(&["application/json, text/event-stream"]));
+        assert!(accepts(&["application/json", "Text/Event-Stream"]));
+        assert!(accepts(&["text/event-stream; q=0.5, application/json"]));
+        assert!(!accepts(&[]));
+        assert!(!accepts(&["application/json"]));
+        // A wildcard is not a client that can take a stream.
+        assert!(!accepts(&["*/*"]));
+        // `q=0` refuses it, however it is written.
+        assert!(!accepts(&["application/json, text/event-stream;q=0"]));
+        assert!(!accepts(&["text/event-stream; Q = 0.000"]));
+    }
 
     #[test]
     fn origin_policy() {

@@ -481,7 +481,7 @@ mod tests {
         up.offers = Some(Offers {
             resources: true,
             prompts: true,
-            tools_list_changed: false,
+            ..Offers::default()
         });
         let findings = upstream(&server(""), &up, None, at(0));
         let warned: Vec<&str> = findings

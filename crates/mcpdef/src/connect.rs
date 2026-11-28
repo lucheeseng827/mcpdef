@@ -100,7 +100,7 @@ pub async fn examine(cfg: &Config, scratch: &Path, wait: Duration) -> Result<Gat
     let audit = scratch.join("audit.log");
     let ledger = Ledger::open(&audit)
         .with_context(|| format!("opening a scratch ledger {}", audit.display()))?;
-    let wait = cfg.gateway.upstream_timeout().unwrap_or(wait);
+    let wait = cfg.gateway.upstream_timeout_set().unwrap_or(wait);
     let gw =
         assemble(cfg, ledger, Some(&scratch.join("pins.toml")))?.with_upstream_timeout(Some(wait));
     gw.start_supervised(servers(cfg), Startup::Degraded).await?;
@@ -129,6 +129,13 @@ fn assemble(cfg: &Config, ledger: Ledger, pins_to: Option<&Path>) -> Result<Gate
         .with_rbac(Some(cfg.rbac()))
         // The client keys it issued, which a listener that takes them reads.
         .with_keys(cfg.issued_keys())
+        .with_max_subscriptions(cfg.gateway.max_subscriptions())
+        // What a 2025-11-25 server may ask the client for, said to it as it
+        // opens, and how long the client may take to answer.
+        .with_input(
+            cfg.gateway.input_capabilities(),
+            cfg.gateway.input_timeout(),
+        )
         // Policy-as-code rules (per-agent / per-argument) over the allowlist; a
         // no-op when no `[[policy]]` rules are defined.
         .with_policy_rules(cfg.policy_rules())

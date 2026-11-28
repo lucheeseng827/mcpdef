@@ -555,8 +555,10 @@ async fn what_a_server_asks_is_scanned() {
 }
 
 /// A 2025-11-25 server asks its client with a request of its own, and waits.
-/// Through MCPdef it is answered at once: `-32601` for what MCPdef does not
-/// relay, and `{}` for a `ping`. The call it was making goes on.
+/// Through a gateway that names nothing in `[gateway] input_capabilities` it
+/// is answered at once: `-32601` for what MCPdef does not relay, recorded
+/// under `input-required`, and `{}` for a `ping`. The call it was making goes
+/// on. `stdio_input.rs` has what is relayed.
 #[tokio::test]
 async fn a_legacy_server_asking_its_client_is_answered_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -587,27 +589,28 @@ async fn a_legacy_server_asking_its_client_is_answered_at_once() {
                 .unwrap()
         }
     };
-    for (id, asked) in [
-        (1, method::ELICITATION_CREATE),
-        (2, method::SAMPLING_CREATE_MESSAGE),
-        (3, method::ROOTS_LIST),
+    let mut expected_records = Vec::new();
+    for (id, asked, capability) in [
+        (1, method::ELICITATION_CREATE, "elicitation"),
+        (2, method::SAMPLING_CREATE_MESSAGE, "sampling"),
+        (3, method::ROOTS_LIST, "roots"),
     ] {
         let reply = ask(id, asked).await;
         let expected = json!({
             "code": -32601,
             "message": format!(
-                "MCPdef does not relay `{asked}` to its clients: through it, a server asks for \
-                 input in its result, on the 2026-07-28 wire"
+                "MCPdef does not relay `{asked}` to its client: `[gateway] input_capabilities` \
+                 does not name `{capability}`"
             ),
         });
         assert_eq!(text(&reply), format!("answered: {expected}"));
+        expected_records.push(outcome(asked, "deny", Some("input-required")));
+        expected_records.push(outcome("tools/call", "allow", None));
     }
     let pinged = ask(4, method::PING).await;
     assert_eq!(text(&pinged), "answered: {}");
-    assert_eq!(
-        records(&audit),
-        vec![outcome("tools/call", "allow", None); 4]
-    );
+    expected_records.push(outcome("tools/call", "allow", None));
+    assert_eq!(records(&audit), expected_records);
 }
 
 /// The done-when list, with the real mock over stdio and a modern client

@@ -38,6 +38,16 @@ struct Seen {
     redirected: AtomicUsize,
     /// Whether every request must carry [`TOKEN`].
     requires_token: bool,
+    /// The progress tokens `stream` calls arrived with.
+    tokens: Mutex<Vec<serde_json::Value>>,
+    /// Lets a `stream` answer's last piece go.
+    release: tokio::sync::Notify,
+    /// What each `notifications/cancelled` said.
+    cancelled: Mutex<Vec<serde_json::Value>>,
+    /// Told when one arrives.
+    heard_cancel: tokio::sync::Notify,
+    /// Whether each cancellation is held, never answered.
+    hold_cancels: std::sync::atomic::AtomicBool,
 }
 
 /// Counts a slow call as running until it is dropped, finished or not.
@@ -89,6 +99,14 @@ async fn mcp(State(seen): State<Arc<Seen>>, headers: HeaderMap, body: String) ->
         return StatusCode::BAD_REQUEST.into_response();
     }
     seen.headers.lock().unwrap().push(headers.clone());
+    if msg.method() == Some("notifications/cancelled") {
+        let params = msg.params.clone().unwrap_or_default();
+        seen.cancelled.lock().unwrap().push(params);
+        seen.heard_cancel.notify_one();
+        if seen.hold_cancels.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    }
     let Some(id) = msg.id.clone() else {
         return StatusCode::ACCEPTED.into_response();
     };
@@ -112,7 +130,8 @@ async fn mcp(State(seen): State<Arc<Seen>>, headers: HeaderMap, body: String) ->
         // notification, then the reply.
         Some("notify") => {
             let stray = Message::result(Id::Str("elsewhere".into()), json!({ "tag": "stray" }));
-            let note = Message::notification("notifications/progress", Some(json!({ "n": 1 })));
+            let note =
+                Message::notification("notifications/resources/updated", Some(json!({ "n": 1 })));
             let reply = Message::result(id, json!({ "tag": "notify" }));
             let body: String = [stray, note, reply]
                 .iter()
@@ -120,6 +139,124 @@ async fn mcp(State(seen): State<Arc<Seen>>, headers: HeaderMap, body: String) ->
                 .collect();
             ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
         }
+        // An answer streamed as SSE a piece at a time: progress under the
+        // request's token, a log message and a change, then, once the test
+        // releases it, more progress and the reply.
+        Some("stream") => {
+            let token = msg
+                .params
+                .as_ref()
+                .map(|p| p["_meta"]["progressToken"].clone())
+                .unwrap_or_default();
+            seen.tokens.lock().unwrap().push(token.clone());
+            let event = |m: Message| format!("event: message\ndata: {}\n\n", m.to_json_line());
+            let progress = |n: u64| {
+                Message::notification(
+                    "notifications/progress",
+                    Some(json!({ "progressToken": token, "progress": n, "total": 2 })),
+                )
+            };
+            let first = [
+                progress(1),
+                Message::notification(
+                    "notifications/message",
+                    Some(json!({ "level": "info", "data": "half way" })),
+                ),
+                Message::notification("notifications/tools/list_changed", None),
+            ]
+            .map(event)
+            .concat();
+            let rest = [progress(2), Message::result(id, json!({ "tag": "stream" }))]
+                .map(event)
+                .concat();
+            let pieces = stream::iter([(false, first), (true, rest)]).then(move |(held, piece)| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if held {
+                        seen.release.notified().await;
+                    }
+                    Ok::<_, Infallible>(piece)
+                }
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from_stream(pieces),
+            )
+                .into_response()
+        }
+        // A session the server has ended, said in an SSE body: a change, then
+        // the error.
+        Some("expired-stream") => {
+            let note = Message::notification("notifications/tools/list_changed", None);
+            let body = format!(
+                "event: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                note.to_json_line(),
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Session not found"}}"#
+            );
+            (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+                .into_response()
+        }
+        // A refusal said in an SSE body: a log message and a change, then the
+        // JSON-RPC error that answers the call.
+        Some("refused-stream") => {
+            let log = Message::notification(
+                "notifications/message",
+                Some(json!({ "level": "error", "data": "refused" })),
+            );
+            let change = Message::notification("notifications/tools/list_changed", None);
+            let error = Message::error(id, -32602, "refused");
+            let body: String = [log, change, error]
+                .iter()
+                .map(|m| format!("event: message\ndata: {}\n\n", m.to_json_line()))
+                .collect();
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+                .into_response()
+        }
+        // Progress, the reply, then more progress after it.
+        Some("late-progress") => {
+            let progress = |n: u64| {
+                Message::notification(
+                    "notifications/progress",
+                    Some(json!({ "progressToken": "p", "progress": n })),
+                )
+            };
+            let reply = Message::result(id, json!({ "tag": "late-progress" }));
+            let body: String = [progress(1), reply, progress(2)]
+                .iter()
+                .map(|m| format!("event: message\ndata: {}\n\n", m.to_json_line()))
+                .collect();
+            ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+        // An error under a null id, then progress.
+        Some("null-late-progress") => {
+            let error = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"lost"}}"#;
+            let progress = Message::notification(
+                "notifications/progress",
+                Some(json!({ "progressToken": "p", "progress": 1 })),
+            );
+            let body = format!(
+                "event: message\ndata: {error}\n\nevent: message\ndata: {}\n\n",
+                progress.to_json_line()
+            );
+            ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+        // An answer that is a notification, as a single JSON object.
+        Some("json-note") => json(
+            StatusCode::OK,
+            Message::notification(
+                "notifications/message",
+                Some(json!({ "level": "info", "data": "note" })),
+            )
+            .to_json_line(),
+        ),
         // A server that could not read the request's id answers with a null one.
         Some("null-id") => json(
             StatusCode::BAD_REQUEST,
@@ -185,6 +322,17 @@ async fn open_with(
     mut client: HttpClient,
     options: HandleOptions,
 ) -> Result<UpstreamHandle, TransportError> {
+    opening(&mut client).await?;
+    Ok(UpstreamHandle::spawn_with(
+        "http",
+        Box::new(client),
+        options,
+    ))
+}
+
+/// The opening the gateway runs on the raw transport, after which it takes
+/// concurrent requests.
+async fn opening(client: &mut HttpClient) -> Result<(), TransportError> {
     assert!(
         client.concurrent().is_none(),
         "nothing to share before the opening"
@@ -205,11 +353,7 @@ async fn open_with(
         client.concurrent().is_some(),
         "Streamable HTTP takes concurrent requests"
     );
-    Ok(UpstreamHandle::spawn_with(
-        "http",
-        Box::new(client),
-        options,
-    ))
+    Ok(())
 }
 
 async fn upstream(max_inflight: usize) -> (UpstreamHandle, Arc<Seen>) {
@@ -330,7 +474,56 @@ async fn notifications_in_an_answer_reach_subscribers() {
     let note = notes
         .try_recv()
         .expect("the notification came with the answer");
-    assert_eq!(note.method(), Some("notifications/progress"));
+    assert_eq!(note.method(), Some("notifications/resources/updated"));
+}
+
+/// `wait`, or a failed test if it takes longer than any healthy run would.
+async fn within<T>(wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("in good time")
+}
+
+#[tokio::test]
+async fn a_streamed_answer_hands_on_each_notification_as_it_is_read() {
+    let (up, seen) = upstream(16).await;
+    let mut notes = up.subscribe();
+    let (along, mut heard) = tokio::sync::mpsc::channel(8);
+    let mut request = call(1, "stream", json!({}));
+    request.params.as_mut().unwrap()["_meta"] = json!({ "progressToken": "tok" });
+    let call = {
+        let up = up.clone();
+        tokio::spawn(async move {
+            up.call_along(request, None, &HeaderMap::new(), Some(along))
+                .await
+        })
+    };
+
+    // The first piece reaches the call while the server holds the rest back.
+    let first = within(heard.recv()).await.expect("the call's progress");
+    assert_eq!(first.method(), Some("notifications/progress"));
+    assert_eq!(first.params.as_ref().unwrap()["progressToken"], "tok");
+    let log = within(heard.recv()).await.expect("the call's log message");
+    assert_eq!(log.method(), Some("notifications/message"));
+    // A change goes to every subscriber, not to the call.
+    let change = within(notes.recv()).await.unwrap();
+    assert_eq!(change.method(), Some("notifications/tools/list_changed"));
+    assert!(!call.is_finished(), "the answer has not come yet");
+
+    seen.release.notify_one();
+    let second = within(heard.recv())
+        .await
+        .expect("the call's last progress");
+    assert_eq!(second.params.unwrap()["progress"], 2);
+    let reply = within(call).await.unwrap().unwrap();
+    assert_eq!(tag(&reply), "stream");
+    // Upstream, the token was a private one.
+    let tokens = seen.tokens.lock().unwrap().clone();
+    assert!(matches!(tokens.as_slice(), [t] if t.is_i64()), "{tokens:?}");
+    assert!(
+        notes.try_recv().is_err(),
+        "only the change went to subscribers"
+    );
 }
 
 #[tokio::test]
@@ -612,4 +805,197 @@ async fn a_refused_connection_says_why() {
         err.contains("Connection refused"),
         "the cause is kept: {err}"
     );
+}
+
+#[tokio::test]
+async fn nothing_in_an_error_status_is_handed_on_ahead_of_it() {
+    let (up, _seen) = upstream(16).await;
+    let mut notes = up.subscribe();
+    let (along, mut heard) = tokio::sync::mpsc::channel(8);
+    let ended = up
+        .call_along(
+            call(1, "expired-stream", json!({})),
+            None,
+            &HeaderMap::new(),
+            Some(along),
+        )
+        .await;
+    assert!(matches!(ended, Err(CallError::Down(_))), "{ended:?}");
+    assert!(
+        notes.try_recv().is_err(),
+        "the change in a 404 was not handed on"
+    );
+    assert!(heard.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn nothing_in_a_refusal_is_handed_on_with_its_error() {
+    let (up, _seen) = upstream(16).await;
+    let mut notes = up.subscribe();
+    let (along, mut heard) = tokio::sync::mpsc::channel(8);
+    let refused = up
+        .call_along(
+            call(1, "refused-stream", json!({})),
+            None,
+            &HeaderMap::new(),
+            Some(along),
+        )
+        .await
+        .unwrap();
+    // The error is the call's answer, and all that comes of the body.
+    assert_eq!(refused.error.unwrap()["code"], -32602);
+    assert!(
+        heard.try_recv().is_err(),
+        "the log message in a 400 was handed on"
+    );
+    assert!(
+        notes.try_recv().is_err(),
+        "the change in a 400 was handed on"
+    );
+}
+
+/// Call `slow` on `up` until the upstream has it, then stop waiting on it.
+async fn abandoned(up: &UpstreamHandle, seen: &Seen, slow: Message) {
+    let waiting = {
+        let up = up.clone();
+        tokio::spawn(async move { up.call(slow, None).await })
+    };
+    within(async {
+        while seen.slow_ids.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_call_its_caller_stops_waiting_on_is_cancelled_upstream() {
+    let (up, seen) = upstream(16).await;
+    let slow = call(1, "slow", json!({ "delay_ms": 5_000, "tag": "slow" }));
+    abandoned(&up, &seen, slow).await;
+    // A 2025-11-25 upstream reads a closed stream as nothing, so it is told,
+    // under the id the call went up with.
+    within(seen.heard_cancel.notified()).await;
+    let private = seen.slow_ids.lock().unwrap()[0].clone();
+    let cancelled = seen.cancelled.lock().unwrap();
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled[0]["requestId"], json!(private));
+}
+
+#[tokio::test]
+async fn a_modern_call_is_cancelled_by_its_closed_stream_alone() {
+    let (up, seen) = upstream(16).await;
+    let mut slow = call(1, "slow", json!({ "delay_ms": 60_000, "tag": "slow" }));
+    slow.params.as_mut().unwrap()["_meta"] =
+        json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
+    abandoned(&up, &seen, slow).await;
+    // Dropping the exchange closed the call's stream, which is the
+    // cancellation a 2026-07-28 upstream reads: the upstream sees the call go,
+    // long before it would have finished.
+    within(async {
+        while seen.running.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    // Nothing more is sent.
+    let told = tokio::time::timeout(Duration::from_millis(500), seen.heard_cancel.notified());
+    assert!(told.await.is_err(), "{:?}", seen.cancelled.lock().unwrap());
+}
+
+#[tokio::test]
+async fn cancellations_on_their_way_at_once_are_bounded() {
+    let seen = Arc::new(Seen::default());
+    // An upstream that takes each cancellation and never answers it.
+    seen.hold_cancels.store(true, Ordering::SeqCst);
+    let base = serve(Arc::clone(&seen)).await;
+    let client = HttpClient::streamable(format!("{base}/mcp")).unwrap();
+    let up = open(client, 64).await.unwrap();
+    let limit = Duration::from_millis(200);
+    let calls = (0..40).map(|n| {
+        let up = up.clone();
+        async move {
+            let slow = call(n, "slow", json!({ "delay_ms": 5_000, "tag": "slow" }));
+            up.call(slow, Some(limit)).await
+        }
+    });
+    for gave_up in futures_util::future::join_all(calls).await {
+        assert_eq!(gave_up, Err(CallError::Timeout(limit)));
+    }
+    // Sixteen are on their way, held there; the rest went untold.
+    within(async {
+        while seen.cancelled.lock().unwrap().len() < 16 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(seen.cancelled.lock().unwrap().len(), 16);
+}
+
+#[tokio::test]
+async fn progress_after_a_reply_under_no_id_is_not_handed_on() {
+    let seen = Arc::new(Seen::default());
+    let base = serve(Arc::clone(&seen)).await;
+    let mut client = HttpClient::streamable(format!("{base}/mcp")).unwrap();
+    opening(&mut client).await.unwrap();
+    let peer = client.concurrent().unwrap();
+    let heard = Mutex::new(Vec::new());
+    let rest = peer
+        .exchange_along(
+            &call(1, "null-late-progress", json!({})),
+            &HeaderMap::new(),
+            &|m| heard.lock().unwrap().push(m),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1, "the reply: {rest:?}");
+    assert!(heard.into_inner().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn progress_after_its_calls_answer_is_not_handed_on() {
+    let seen = Arc::new(Seen::default());
+    let base = serve(Arc::clone(&seen)).await;
+    let mut client = HttpClient::streamable(format!("{base}/mcp")).unwrap();
+    opening(&mut client).await.unwrap();
+    let peer = client.concurrent().unwrap();
+    let heard = Mutex::new(Vec::new());
+    let rest = peer
+        .exchange_along(
+            &call(1, "late-progress", json!({})),
+            &HeaderMap::new(),
+            &|m| heard.lock().unwrap().push(m),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1, "the reply: {rest:?}");
+    let heard = heard.into_inner().unwrap();
+    let said: Vec<_> = heard
+        .iter()
+        .map(|m| m.params.as_ref().unwrap()["progress"].clone())
+        .collect();
+    assert_eq!(said, [json!(1)], "{heard:?}");
+}
+
+#[tokio::test]
+async fn a_notification_in_an_answer_not_streamed_is_handed_on_too() {
+    let seen = Arc::new(Seen::default());
+    let base = serve(Arc::clone(&seen)).await;
+    let mut client = HttpClient::streamable(format!("{base}/mcp")).unwrap();
+    opening(&mut client).await.unwrap();
+    let peer = client.concurrent().unwrap();
+    let heard = Mutex::new(Vec::new());
+    let rest = peer
+        .exchange_along(&call(1, "json-note", json!({})), &HeaderMap::new(), &|m| {
+            heard.lock().unwrap().push(m)
+        })
+        .await
+        .unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
+    let heard = heard.into_inner().unwrap();
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert_eq!(heard[0].method(), Some("notifications/message"));
 }

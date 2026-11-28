@@ -5,7 +5,7 @@
 use crate::gateway::{Features, Gateway, Upstream};
 use crate::load::{self, Budget, Expect, Load};
 use crate::mock::{self, HttpMock, MockTool};
-use crate::report::{Allowed, Denied, IdleRss, Params, SlowNeighbour};
+use crate::report::{Allowed, Denied, IdleRss, Params, Size, SlowNeighbour};
 use crate::stats::{summarize, Summary};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -23,14 +23,27 @@ pub struct Ctx {
 }
 
 impl Params {
-    /// The default full run, or the CI-sized quick one.
-    pub fn defaults(quick: bool) -> Params {
+    /// A run of this size's parameters, before the options given on top.
+    ///
+    /// A long run differs from a full one only in its timed calls: ten times as
+    /// many, from one client. Its p99 then sits at the edge of its slowest 300
+    /// calls rather than 30, so a disturbed moment moves it less.
+    pub fn defaults(size: Size) -> Params {
+        let quick = size == Size::Quick;
         let slow_ms = if quick { 1_000 } else { 5_000 };
         Params {
             quick,
+            long: size == Size::Long,
             warmup: if quick { 100 } else { 300 },
-            requests: if quick { 600 } else { 3_000 },
-            concurrency: vec![1, 16],
+            requests: match size {
+                Size::Quick => 600,
+                Size::Full => 3_000,
+                Size::Long => 30_000,
+            },
+            concurrency: match size {
+                Size::Long => vec![1],
+                Size::Quick | Size::Full => vec![1, 16],
+            },
             slow_ms,
             neighbour_upstreams: 20,
             neighbour_concurrency: 8,

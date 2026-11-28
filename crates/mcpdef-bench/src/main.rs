@@ -40,7 +40,7 @@ mod wasm;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use report::{Machine, Params, Report, Scenarios, SCHEMA};
+use report::{Machine, Params, Report, Scenarios, Size, SCHEMA};
 use scenarios::{Ctx, Transport};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -81,11 +81,16 @@ struct RunArgs {
     #[arg(long)]
     mcpdef: Option<PathBuf>,
     /// A CI-sized run: fewer calls, and the slow neighbour at 1 s instead of 5 s.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "long")]
     quick: bool,
-    /// Scenarios to run, comma-separated.
-    #[arg(long, value_enum, value_delimiter = ',', default_value = DEFAULT_SCENARIOS)]
-    scenarios: Vec<Scenario>,
+    /// The bar's long run: 30,000 timed calls from one client, of the allowed
+    /// call with and without a token unless --scenarios names others.
+    #[arg(long)]
+    long: bool,
+    /// Scenarios to run, comma-separated [default: every one this build can
+    /// run; with --long, allowed,allowed-bearer]
+    #[arg(long, value_enum, value_delimiter = ',')]
+    scenarios: Option<Vec<Scenario>>,
     /// The component wasm-instantiate makes instances of.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
     #[arg(long, default_value = concat!(
@@ -118,10 +123,23 @@ struct RunArgs {
 }
 
 impl RunArgs {
-    /// The run's parameters: the defaults for a full or a quick run, with the
+    fn size(&self) -> Size {
+        Size::of(self.quick, self.long)
+    }
+
+    /// The scenarios asked for, or the run's own: every one, or a long run's.
+    fn scenarios(&self) -> Vec<Scenario> {
+        match (&self.scenarios, self.size()) {
+            (Some(asked), _) => asked.clone(),
+            (None, Size::Long) => LONG_SCENARIOS.to_vec(),
+            (None, Size::Quick | Size::Full) => DEFAULT_SCENARIOS.to_vec(),
+        }
+    }
+
+    /// The run's parameters: the defaults for a run of its size, with the
     /// options given on top.
     fn params(&self) -> Params {
-        let mut params = Params::defaults(self.quick);
+        let mut params = Params::defaults(self.size());
         if let Some(ms) = self.slow_ms {
             params.slow_ms = ms;
             params.neighbour_beside_ms = 3 * ms;
@@ -161,14 +179,24 @@ fn runs(s: &str) -> Result<usize, String> {
 
 /// Every scenario this build can run: wasm-instantiate only in a build with the
 /// `wasm` feature, which links the sandbox in.
-#[cfg(feature = "wasm")]
-const DEFAULT_SCENARIOS: &str =
-    "allowed,allowed-bearer,allowed-bearer-fsync,denied,slow-neighbour,idle-rss,wasm-instantiate";
-#[cfg(not(feature = "wasm"))]
-const DEFAULT_SCENARIOS: &str =
-    "allowed,allowed-bearer,allowed-bearer-fsync,denied,slow-neighbour,idle-rss";
+const DEFAULT_SCENARIOS: &[Scenario] = &[
+    Scenario::Allowed,
+    Scenario::AllowedBearer,
+    Scenario::AllowedBearerFsync,
+    Scenario::Denied,
+    Scenario::SlowNeighbour,
+    Scenario::IdleRss,
+    #[cfg(feature = "wasm")]
+    Scenario::WasmInstantiate,
+];
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+/// What a long run times unless asked otherwise: the call the bar's first row
+/// is about, allowed with its token checked against cached keys, and the same
+/// call with no token, so that what moves its tail can be told apart from what
+/// the token's check adds.
+const LONG_SCENARIOS: &[Scenario] = &[Scenario::Allowed, Scenario::AllowedBearer];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Scenario {
     Allowed,
     AllowedBearer,
@@ -294,7 +322,8 @@ fn mcpdef_binary(given: Option<PathBuf>, self_exe: &Path) -> Result<PathBuf> {
 }
 
 async fn run(a: RunArgs) -> Result<()> {
-    if cfg!(not(feature = "wasm")) && a.scenarios.contains(&Scenario::WasmInstantiate) {
+    let wanted = a.scenarios();
+    if cfg!(not(feature = "wasm")) && wanted.contains(&Scenario::WasmInstantiate) {
         bail!(
             "wasm-instantiate needs a harness built with the `wasm` feature: \
              cargo build --release -p mcpdef-bench --features wasm"
@@ -313,7 +342,7 @@ async fn run(a: RunArgs) -> Result<()> {
         params: params.clone(),
     };
 
-    let want = |s| a.scenarios.contains(&s);
+    let want = |s| wanted.contains(&s);
     let mut scenarios = Scenarios::default();
     let calls = scenarios::Calls {
         allowed: want(Scenario::Allowed),
@@ -367,6 +396,15 @@ async fn run(a: RunArgs) -> Result<()> {
         eprintln!("mcpdef-bench: report written to {}", out.display());
     }
     print!("{}", report.render());
+    // Written and shown first, so that what went wrong can be looked at.
+    let shortfalls = report.shortfalls();
+    if !shortfalls.is_empty() {
+        bail!(
+            "not every call came back as expected, so this run measured something other \
+             than the gateway: {}",
+            shortfalls.join("; ")
+        );
+    }
     Ok(())
 }
 
@@ -571,7 +609,48 @@ mod tests {
             neighbour_concurrency: 8,
             ..params
         };
-        assert_eq!(as_default, Params::defaults(false));
+        assert_eq!(as_default, Params::defaults(Size::Full));
+    }
+
+    #[test]
+    fn a_long_run_times_thirty_thousand_calls_from_one_client() {
+        let long = run_args(&["--long"]).unwrap();
+        assert_eq!(long.scenarios(), LONG_SCENARIOS);
+        let params = long.params();
+        assert_eq!(params.size(), Size::Long);
+        assert_eq!(
+            (params.requests, params.concurrency.as_slice()),
+            (30_000, &[1][..])
+        );
+        // Only the timed calls differ from a full run's: the warm-up, and every
+        // scenario's other parameters, are a full run's.
+        let as_full = Params {
+            long: false,
+            requests: 3_000,
+            concurrency: vec![1, 16],
+            ..params
+        };
+        assert_eq!(as_full, Params::defaults(Size::Full));
+
+        // Options given on top still apply, and it stays a long run.
+        let asked = run_args(&[
+            "--long",
+            "--scenarios",
+            "allowed-bearer",
+            "--concurrency",
+            "1,16",
+        ])
+        .unwrap();
+        assert_eq!(asked.scenarios(), [Scenario::AllowedBearer]);
+        let params = asked.params();
+        assert_eq!(
+            (params.size(), params.concurrency.as_slice()),
+            (Size::Long, &[1, 16][..])
+        );
+
+        assert_eq!(run_args(&[]).unwrap().scenarios(), DEFAULT_SCENARIOS);
+        let both = run_args(&["--long", "--quick"]).err().expect("refused");
+        assert!(both.to_string().contains("cannot be used with"), "{both}");
     }
 
     #[test]

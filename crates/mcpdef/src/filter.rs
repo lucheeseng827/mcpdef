@@ -270,6 +270,7 @@ async fn check(
         // The check's peer is the proxy, not the client.
         peer: None,
         trace: traceparent(&headers),
+        ..Caller::default()
     };
     match filter.gw.authorize(server, &msg, &caller, ASKER).await {
         Authorization::Unjudged if server.is_none() => unrouted(),

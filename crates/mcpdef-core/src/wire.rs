@@ -78,6 +78,9 @@ pub mod meta_key {
     pub const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
     /// Result-side: where a modern response carries the server's identity.
     pub const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+    /// On each message of a `subscriptions/listen` stream, and its completion
+    /// result: the id of the listen request, which names the subscription.
+    pub const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
 }
 
 /// Mirrored HTTP header names, lower-cased.
@@ -95,6 +98,9 @@ pub mod header {
 
 /// JSON-RPC error codes this revision allocates.
 pub mod error_code {
+    /// Standard JSON-RPC: the request is not one the server takes as it was
+    /// sent.
+    pub const INVALID_REQUEST: i64 = -32600;
     /// Standard JSON-RPC. Paired with HTTP 404 on the modern transport, whose
     /// JSON-RPC body is what tells a client this endpoint is a modern MCP server
     /// with no such method, rather than a legacy server with no MCP endpoint.
@@ -420,6 +426,19 @@ pub fn input_required(result: &Value) -> bool {
     result.get("resultType").and_then(Value::as_str) == Some(result_type::INPUT_REQUIRED)
 }
 
+/// Give `answer`, an answer to a 2026-07-28 request, the `resultType` every
+/// modern result must carry: `complete`, where its result has none. That is a
+/// result relayed from a 2025-11-25 server, or one a gateway writes itself,
+/// such as a tool error. A result that names its type, an interim
+/// `input_required` among them, keeps it. An error has no result to mark.
+pub fn mark_complete(answer: &mut Message) {
+    if let Some(result) = answer.result.as_mut().and_then(Value::as_object_mut) {
+        result
+            .entry("resultType")
+            .or_insert_with(|| Value::from(result_type::COMPLETE));
+    }
+}
+
 /// What a modern request's client can be asked for in an
 /// `InputRequiredResult`: the `elicitation`, `sampling` and `roots` it
 /// declares, as it declares them. `{}` for a legacy request, which could not
@@ -465,44 +484,88 @@ pub fn unanswerable_input(result: &Value, capabilities: &Value) -> Option<String
         return Some("its `inputRequests` is not an object".into());
     };
     for (key, request) in requests {
-        let declared = match request.get("method").and_then(Value::as_str) {
-            Some(method::ELICITATION_CREATE) => {
-                let url = request
-                    .get("params")
-                    .and_then(|params| params.get("mode"))
-                    .and_then(Value::as_str)
-                    == Some("url");
-                match capabilities.get("elicitation") {
-                    None => false,
-                    Some(modes) if url => modes.get("url").is_some(),
-                    Some(modes) => modes.get("form").is_some() || modes.get("url").is_none(),
-                }
-            }
-            Some(method::SAMPLING_CREATE_MESSAGE) => capabilities.get("sampling").is_some(),
-            Some(method::ROOTS_LIST) => capabilities.get("roots").is_some(),
-            Some(other) => {
+        let Some(method) = request.get("method").and_then(Value::as_str) else {
+            return Some(format!("its input request '{key}' names no method"));
+        };
+        let params = request.get("params");
+        match can_answer(method, params, capabilities) {
+            Some(true) => {}
+            Some(false) => {
                 return Some(format!(
-                    "its input request '{key}' is `{other}`, which no server may send"
+                    "its input request '{key}' is `{method}`{}, which the client did not \
+                     declare it can answer",
+                    asked_in(method, params)
                 ))
             }
-            None => return Some(format!("its input request '{key}' names no method")),
-        };
-        if !declared {
-            let method = request["method"].as_str().unwrap_or_default();
-            let mode = if method == method::ELICITATION_CREATE
-                && request["params"]["mode"].as_str() == Some("url")
-            {
-                " in URL mode"
-            } else {
-                ""
-            };
-            return Some(format!(
-                "its input request '{key}' is `{method}`{mode}, which the client did not \
-                 declare it can answer"
-            ));
+            None => {
+                return Some(format!(
+                    "its input request '{key}' is `{method}`, which no server may send"
+                ))
+            }
         }
     }
     None
+}
+
+/// The capability a client declares to be asked `method` by a server: the
+/// one of [`INPUT_CAPABILITIES`] it falls under, or `None` for a method no
+/// server may ask its client for input with.
+pub fn input_capability(method: &str) -> Option<&'static str> {
+    match method {
+        method::ELICITATION_CREATE => Some("elicitation"),
+        method::SAMPLING_CREATE_MESSAGE => Some("sampling"),
+        method::ROOTS_LIST => Some("roots"),
+        _ => None,
+    }
+}
+
+/// Whether a client that declared `capabilities` can answer a server asking
+/// it `method` with `params`, or `None` when `method` is none a server may
+/// ask its client for input with ([`input_capability`]).
+///
+/// A form elicitation needs `elicitation` (an empty one means forms), and one
+/// in URL mode needs `elicitation.url`. A sampling needs `sampling`, and one
+/// that offers the model tools (`tools` or `toolChoice`) needs
+/// `sampling.tools`.
+pub fn can_answer(method: &str, params: Option<&Value>, capabilities: &Value) -> Option<bool> {
+    let declared = capabilities.get(input_capability(method)?);
+    Some(match declared {
+        None => false,
+        Some(modes) if method == method::ELICITATION_CREATE => match by_url(params) {
+            true => modes.get("url").is_some(),
+            false => modes.get("form").is_some() || modes.get("url").is_none(),
+        },
+        Some(sampling) if method == method::SAMPLING_CREATE_MESSAGE && with_tools(params) => {
+            sampling.get("tools").is_some()
+        }
+        Some(_) => true,
+    })
+}
+
+/// How `method` with `params` asks, where that is more than its method: " in
+/// URL mode" for an elicitation that sends the user to a URL, " with tools"
+/// for a sampling that offers the model tools, else "".
+pub fn asked_in(method: &str, params: Option<&Value>) -> &'static str {
+    if method == method::ELICITATION_CREATE && by_url(params) {
+        " in URL mode"
+    } else if method == method::SAMPLING_CREATE_MESSAGE && with_tools(params) {
+        " with tools"
+    } else {
+        ""
+    }
+}
+
+/// Whether a sampling's `params` offer the model tools.
+fn with_tools(params: Option<&Value>) -> bool {
+    params.is_some_and(|params| params.get("tools").is_some() || params.get("toolChoice").is_some())
+}
+
+/// Whether an elicitation's `params` ask in URL mode.
+fn by_url(params: Option<&Value>) -> bool {
+    params
+        .and_then(|params| params.get("mode"))
+        .and_then(Value::as_str)
+        == Some("url")
 }
 
 /// Take off a request the per-request metadata only a modern server reads.
@@ -515,9 +578,10 @@ pub fn unanswerable_input(result: &Value, capabilities: &Value) -> Option<String
 /// refuse — and speak for the downstream client's capabilities, which a proxy
 /// does not.
 ///
-/// Only those three keys go. Anything else in `_meta` (a `progressToken`, say)
-/// stays, and a `_meta` left empty is removed, so the upstream gets what a
-/// 2025-11-25 client would have sent.
+/// Only those three keys go. Anything else in `_meta` (a `progressToken`, say,
+/// which the call then sends up under a private token of its own) stays, and a
+/// `_meta` left empty is removed, so the upstream gets what a 2025-11-25 client
+/// would have sent.
 pub fn strip_modern_meta(msg: &mut Message) {
     let Some(params) = msg.params.as_mut().and_then(Value::as_object_mut) else {
         return;
@@ -677,7 +741,22 @@ pub enum WireError {
         requested: String,
         supported: Vec<String>,
     },
+    /// HTTP 431 + `-32600`. A `tools/call` carries more `Mcp-Param-{Name}`
+    /// headers that no annotation of its tool names than a gateway forwards
+    /// ([`MAX_FORWARDED_PARAM_HEADERS`], [`MAX_FORWARDED_PARAM_BYTES`]). The
+    /// revision has an intermediary forward each such header, so one left out
+    /// would break it unseen: the request is refused whole.
+    #[error("{0}")]
+    TooManyParamHeaders(String),
 }
+
+/// The most `Mcp-Param-{Name}` headers a `tools/call` may carry that no
+/// annotation of its tool names: those a gateway forwards upstream as they
+/// came.
+pub const MAX_FORWARDED_PARAM_HEADERS: usize = 32;
+
+/// The most bytes the names and values of those headers may hold together.
+pub const MAX_FORWARDED_PARAM_BYTES: usize = 8 * 1024;
 
 impl WireError {
     /// The JSON-RPC error code the revision allocates for this rejection.
@@ -687,13 +766,18 @@ impl WireError {
             WireError::UnsupportedProtocolVersion { .. } => {
                 error_code::UNSUPPORTED_PROTOCOL_VERSION
             }
+            WireError::TooManyParamHeaders(_) => error_code::INVALID_REQUEST,
         }
     }
 
-    /// Both of these are `400 Bad Request`. Kept as a method rather than a
-    /// constant because the listener should ask rather than assume.
+    /// `400 Bad Request` for the revision's own two, and
+    /// `431 Request Header Fields Too Large` for headers past what a gateway
+    /// forwards.
     pub fn http_status(&self) -> u16 {
-        400
+        match self {
+            WireError::TooManyParamHeaders(_) => 431,
+            WireError::HeaderMismatch(_) | WireError::UnsupportedProtocolVersion { .. } => 400,
+        }
     }
 
     /// The JSON-RPC error response to send back.
@@ -1975,6 +2059,31 @@ mod tests {
         assert!(!input_required(&json!({ "resultType": "later" })));
     }
 
+    /// A result that names no type is marked complete; one that names its
+    /// type keeps it; an error is left as it is.
+    #[test]
+    fn a_result_with_no_type_is_marked_complete() {
+        let marked = |result: Value| {
+            let mut answer = Message::result(Id::Num(1), result);
+            mark_complete(&mut answer);
+            answer.result.unwrap()
+        };
+        assert_eq!(
+            marked(json!({ "content": [], "isError": true })),
+            json!({ "content": [], "isError": true, "resultType": "complete" })
+        );
+        assert_eq!(marked(json!({})), json!({ "resultType": "complete" }));
+        assert_eq!(marked(spec_input_required()), spec_input_required());
+        assert_eq!(
+            marked(json!({ "resultType": "complete", "tools": [] })),
+            json!({ "resultType": "complete", "tools": [] })
+        );
+        let mut error = Message::error(Id::Num(2), -32601, "no such method");
+        let before = error.clone();
+        mark_complete(&mut error);
+        assert_eq!(error, before);
+    }
+
     #[test]
     fn a_client_can_answer_only_what_it_declared() {
         let result = spec_input_required();
@@ -2037,6 +2146,89 @@ mod tests {
         // Declared URL mode alone takes no forms.
         let only_url = json!({ "elicitation": { "url": {} } });
         assert!(unanswerable_input(&form, &only_url).is_some());
+    }
+
+    /// One request of a server's own, as a 2025-11-25 server sends it, is
+    /// judged by the rule an interim result's requests are.
+    #[test]
+    fn a_servers_request_needs_what_the_client_declared() {
+        let all = json!({ "elicitation": {}, "sampling": {}, "roots": {} });
+        for (asked, capability) in [
+            (method::ELICITATION_CREATE, "elicitation"),
+            (method::SAMPLING_CREATE_MESSAGE, "sampling"),
+            (method::ROOTS_LIST, "roots"),
+        ] {
+            assert_eq!(input_capability(asked), Some(capability));
+            assert_eq!(can_answer(asked, None, &all), Some(true), "{asked}");
+            let others = json!({ "elicitation": {}, "sampling": {}, "roots": {} })
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| *k != capability)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(
+                can_answer(asked, None, &Value::Object(others)),
+                Some(false),
+                "{asked}"
+            );
+        }
+        // No server may ask its client for input with anything else.
+        for asked in [method::PING, method::TOOLS_CALL, "tasks/get"] {
+            assert_eq!(input_capability(asked), None);
+            assert_eq!(can_answer(asked, None, &all), None);
+        }
+        let by_url = json!({ "mode": "url", "url": "https://example.com/" });
+        assert_eq!(
+            can_answer(method::ELICITATION_CREATE, Some(&by_url), &all),
+            Some(false)
+        );
+        assert_eq!(
+            asked_in(method::ELICITATION_CREATE, Some(&by_url)),
+            " in URL mode"
+        );
+        assert_eq!(asked_in(method::ELICITATION_CREATE, None), "");
+        assert_eq!(asked_in(method::SAMPLING_CREATE_MESSAGE, Some(&by_url)), "");
+    }
+
+    /// A sampling that offers the model tools, by `tools` or `toolChoice`,
+    /// needs `sampling.tools`; one that offers none needs `sampling` alone.
+    #[test]
+    fn a_sampling_with_tools_needs_sampling_tools() {
+        let plain = json!({ "messages": [], "maxTokens": 10 });
+        let tools = json!({ "messages": [], "maxTokens": 10, "tools": [{ "name": "t" }] });
+        let choice =
+            json!({ "messages": [], "maxTokens": 10, "toolChoice": { "mode": "required" } });
+        let sampling = json!({ "sampling": {} });
+        let with_tools = json!({ "sampling": { "tools": {} } });
+        let asked = method::SAMPLING_CREATE_MESSAGE;
+        assert_eq!(can_answer(asked, Some(&plain), &sampling), Some(true));
+        assert_eq!(can_answer(asked, None, &sampling), Some(true));
+        for offering in [&tools, &choice] {
+            assert_eq!(
+                can_answer(asked, Some(offering), &sampling),
+                Some(false),
+                "{offering}"
+            );
+            assert_eq!(
+                can_answer(asked, Some(offering), &with_tools),
+                Some(true),
+                "{offering}"
+            );
+            assert_eq!(asked_in(asked, Some(offering)), " with tools");
+        }
+        assert_eq!(can_answer(asked, Some(&plain), &with_tools), Some(true));
+        assert_eq!(asked_in(asked, Some(&plain)), "");
+        // An interim result is judged by the same rule.
+        let interim = json!({ "inputRequests": { "s": { "method": asked, "params": choice } } });
+        assert_eq!(
+            unanswerable_input(&interim, &sampling).as_deref(),
+            Some(
+                "its input request 's' is `sampling/createMessage` with tools, which the client \
+                 did not declare it can answer"
+            )
+        );
+        assert_eq!(unanswerable_input(&interim, &with_tools), None);
     }
 
     #[test]

@@ -65,6 +65,7 @@ fn plan(policy: Policy, upstreams: Vec<Planned>) -> Reconfig {
         pins: None,
         pin_accept: mcpdef_pin::Severity::Info,
         tool_prefixes: None,
+        input: None,
         upstreams,
     }
 }

@@ -32,6 +32,7 @@ use crate::glob_match;
 use crate::result::{self, Detector};
 use crate::transform::{OnError, Transform, Transformed};
 use crate::uri::Uri;
+use crate::urlmatch::UrlMatch;
 use mcpdef_core::Decision;
 use serde_json::Value;
 use std::sync::Arc;
@@ -67,6 +68,9 @@ pub enum ArgOp {
     Glob(String),
     /// The scalar value contains this substring.
     Contains(String),
+    /// The value is a string that parses as a URL whose scheme, host and port
+    /// this admits ([`UrlMatch`]); anything else never matches.
+    Url(UrlMatch),
 }
 
 impl ArgMatch {
@@ -77,6 +81,7 @@ impl ArgMatch {
             ArgOp::Equals(s) => scalar_str(val) == Some(s.clone()),
             ArgOp::Glob(g) => scalar_str(val).is_some_and(|v| glob_match(g, &v)),
             ArgOp::Contains(sub) => scalar_str(val).is_some_and(|v| v.contains(sub)),
+            ArgOp::Url(url) => val.and_then(Value::as_str).is_some_and(|v| url.matches(v)),
         }
     }
 }

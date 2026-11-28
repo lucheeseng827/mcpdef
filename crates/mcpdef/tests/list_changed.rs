@@ -1025,6 +1025,7 @@ async fn an_upstream_a_reload_adds_is_heard() {
             pins: None,
             pin_accept: mcpdef_pin::Severity::Info,
             tool_prefixes: None,
+            input: None,
             upstreams: vec![
                 Planned {
                     server: supervised("a", &a),
@@ -1185,6 +1186,7 @@ async fn a_connection_replaced_by_a_reload_is_no_longer_heard() {
             pins: None,
             pin_accept: mcpdef_pin::Severity::Info,
             tool_prefixes: None,
+            input: None,
             upstreams: vec![Planned {
                 server: supervised("a", &a),
                 changed: true,
@@ -1252,6 +1254,7 @@ async fn a_stdio_client_is_told_once_it_is_initialized() {
         pins: None,
         pin_accept: mcpdef_pin::Severity::Info,
         tool_prefixes: None,
+        input: None,
         upstreams: vec![Planned {
             server: supervised("a", &a),
             changed: false,
@@ -1274,8 +1277,9 @@ async fn a_stdio_client_is_told_once_it_is_initialized() {
     client.finish().await;
 }
 
-/// A client that never sends `initialize`, as on the 2026-07-28 wire, has no
-/// way to ask for notifications there, and is sent none.
+/// A client that never sends `initialize`, as on the 2026-07-28 wire, is
+/// offered word of changes on a `subscriptions/listen` stream, and is sent none
+/// unless it opens one.
 #[tokio::test]
 async fn a_client_that_never_initializes_is_told_nothing() {
     let a = Upstream::listing(&["echo"]);
@@ -1285,7 +1289,10 @@ async fn a_client_that_never_initializes_is_told_nothing() {
     let discover = client
         .ask(method::SERVER_DISCOVER, Some(modern.clone()))
         .await;
-    assert_eq!(discover.result.unwrap()["capabilities"]["tools"], json!({}));
+    assert_eq!(
+        discover.result.unwrap()["capabilities"]["tools"],
+        json!({ "listChanged": true })
+    );
     let list = client.ask(method::TOOLS_LIST, Some(modern)).await;
     assert_eq!(listed_names(&list), ["echo"]);
     a.add("fresh");

@@ -6,11 +6,15 @@
 
 use super::lists::{next_cursor, MAX_ENTRIES, MAX_PAGES};
 use super::{
-    deny_reason, reject_error, Gateway, Inner, Mirroring, Opened, Slot, Upstream, GATEWAY_AGENT,
+    deny_reason, reject_error, subscriptions, Gateway, Inner, Mirroring, Opened, Slot, Upstream,
+    GATEWAY_AGENT,
 };
 use crate::redact::redact_urls;
 use mcpdef_audit::{Attrs, Entry, Kind, ToolChanges};
+use mcpdef_core::wire::WireModel;
 use mcpdef_core::{method, Decision, Id, Message};
+use mcpdef_transport::{Asking, Hearing};
+use serde_json::{json, Map, Value};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -25,9 +29,10 @@ const RELIST_QUIET: Duration = Duration::from_millis(100);
 /// The longest a burst that does not stop holds a re-list back.
 const RELIST_MAX_DELAY: Duration = Duration::from_secs(1);
 
-/// How long a re-list waits for its answer when `upstream_timeout_ms` sets no
-/// bound. Nobody waits on a re-list, and one that never ends would leave the
-/// upstream's tools as they were without a word.
+/// The longest a re-list waits for its answer, or `upstream_timeout_ms` where
+/// that is shorter. Nobody waits on a re-list, and one that never ends would
+/// leave the upstream's tools as they were without a word; the per-call
+/// timeout, five minutes by default, is sized for calls someone waits on.
 const RELIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The method of the record a re-list that changed something writes, and of
@@ -39,6 +44,10 @@ impl Gateway {
     /// word that its tools changed, and list them again each time it comes:
     /// at once if it came while the opening listed them.
     pub(super) fn watch_tools(&self, id: &str, opened: Opened) {
+        if let Some(hearing) = self.hearing(&opened.upstream) {
+            opened.upstream.handle.hear(hearing);
+        }
+        self.keep_subscribed(id, &opened.upstream);
         let watch = ToolWatch {
             me: Arc::downgrade(&self.inner),
             id: id.to_string(),
@@ -47,6 +56,73 @@ impl Gateway {
             shutdown: self.inner.shutdown.subscribe(),
         };
         tokio::spawn(watch.run(opened.changed));
+    }
+
+    /// The stream connection `up` keeps open for word its upstream sends
+    /// nowhere else, if it says it tells of a change to any list: its `GET`
+    /// stream on the 2025-11-25 wire, a `subscriptions/listen` on the
+    /// 2026-07-28 one, asking for word of each list it tells of. A 2025-11-25
+    /// server that tells of a resource it was asked to watch says so on its
+    /// `GET` stream too, so that is kept open for it whatever it says of its
+    /// lists. What it says while none is open goes unheard, so each one that
+    /// opens is followed by that word as if it came: the tools are listed
+    /// again, listen streams told the prompts and resources may have moved,
+    /// and each resource held on it may have changed.
+    fn hearing(&self, up: &Upstream) -> Option<Hearing> {
+        let offers = &up.offers;
+        let told: Vec<(&str, &str)> = [
+            (
+                offers.tools_list_changed,
+                "toolsListChanged",
+                method::TOOLS_LIST_CHANGED,
+            ),
+            (
+                offers.prompts_list_changed,
+                "promptsListChanged",
+                method::PROMPTS_LIST_CHANGED,
+            ),
+            (
+                offers.resources_list_changed,
+                "resourcesListChanged",
+                method::RESOURCES_LIST_CHANGED,
+            ),
+        ]
+        .into_iter()
+        .filter(|(offered, ..)| *offered)
+        .map(|(_, asked, kind)| (asked, kind))
+        .collect();
+        // A 2025-11-25 server says a resource it was asked to watch changed
+        // on its `GET` stream. A 2026-07-28 one says so on the listen of
+        // MCPdef's own that names it ([`Gateway::keep_subscribed`]).
+        let watches = up.era == WireModel::Legacy && subscriptions::tells(up);
+        if told.is_empty() && !watches {
+            return None;
+        }
+        let mut catch_up: Vec<Message> = told
+            .iter()
+            .map(|(_, kind)| Message::notification(*kind, None))
+            .collect();
+        if watches {
+            // Naming no resource: each held on it may have changed.
+            catch_up.push(Message::notification(method::RESOURCES_UPDATED, None));
+        }
+        let asking = match up.era {
+            WireModel::Legacy => Asking::Get,
+            WireModel::Modern => {
+                let asked: Map<String, Value> = told
+                    .iter()
+                    .map(|(asked, _)| ((*asked).to_string(), Value::Bool(true)))
+                    .collect();
+                let mut listen = Message::request(
+                    Id::Num(0),
+                    method::SUBSCRIPTIONS_LISTEN,
+                    Some(json!({ "notifications": asked })),
+                );
+                up.stamp(&mut listen, &self.inner.client_info);
+                Asking::Listen(listen)
+            }
+        };
+        Some(Hearing { asking, catch_up })
     }
 
     /// Put `tools`, just listed on connection `serial` of upstream `id`, in
@@ -230,7 +306,11 @@ impl ToolWatch {
         loop {
             if waiting {
                 tokio::select! {
-                    heard = heard(&mut self.notices) => if !heard { return },
+                    heard = heard(&mut self.notices, &self.me, &self.id, self.serial) => {
+                        if !heard {
+                            return;
+                        }
+                    }
                     _ = self.shutdown.changed() => return,
                 }
             }
@@ -242,63 +322,125 @@ impl ToolWatch {
                 let quiet = latest.min(tokio::time::Instant::now() + RELIST_QUIET);
                 tokio::select! {
                     () = tokio::time::sleep_until(quiet) => break,
-                    heard = heard(&mut self.notices) => if !heard { return },
+                    heard = heard(&mut self.notices, &self.me, &self.id, self.serial) => {
+                        if !heard {
+                            return;
+                        }
+                    }
                     _ = self.shutdown.changed() => return,
                 }
             }
-            if self.relist().await.is_none() {
-                return;
+            // The notices are read while the tools are listed, however long
+            // the upstream takes to answer: word of its prompts or its
+            // resources goes on at once, and word of its tools lists them
+            // again once this is done.
+            let relisting = relist(&self.me, &self.id, self.serial, &mut self.shutdown);
+            tokio::pin!(relisting);
+            loop {
+                tokio::select! {
+                    relisted = &mut relisting => match relisted {
+                        Some(()) => break,
+                        None => return,
+                    },
+                    heard = heard(&mut self.notices, &self.me, &self.id, self.serial) => {
+                        if !heard {
+                            return;
+                        }
+                        waiting = false;
+                    }
+                }
             }
         }
-    }
-
-    /// List the tools again and put them in force. Word of a change that comes
-    /// meanwhile waits in the notices, and lists them again after.
-    ///
-    /// `None` once there is nothing more to watch for: the gateway is gone, or
-    /// this connection is no longer its upstream's.
-    async fn relist(&mut self) -> Option<()> {
-        let started = Instant::now();
-        let (up, slot, timeout, client) = {
-            let gw = Gateway::upgrade(&self.me)?;
-            let g = gw.inner.governance.load();
-            let slot = g.upstreams.iter().find(|slot| slot.id == self.id)?;
-            let up = slot.conn.as_ref().filter(|up| up.serial == self.serial)?;
-            let timeout = g.upstream_timeout.unwrap_or(RELIST_TIMEOUT);
-            let client = Arc::clone(&gw.inner.client_info);
-            (Arc::clone(up), slot.clone(), timeout, client)
-        };
-        // No hold on the gateway while the upstream answers: dropping it must
-        // still close everything at once.
-        let tools = tokio::select! {
-            tools = list_tools(&slot, &up, &client, timeout) => tools,
-            _ = self.shutdown.changed() => return None,
-        };
-        drop(up);
-        let id = &self.id;
-        let gw = Gateway::upgrade(&self.me)?;
-        match tools {
-            Ok(tools) => {
-                gw.put_tools(id, self.serial, tools, started.elapsed())
-                    .await
-            }
-            Err(why) => eprintln!(
-                "mcpdef: upstream '{id}' said its tools changed, but listing them again failed: \
-                 {why}; it keeps the tools it had"
-            ),
-        }
-        Some(())
     }
 }
 
-/// Wait for word that the tools changed. `false` once the connection is gone.
-async fn heard(notices: &mut broadcast::Receiver<Message>) -> bool {
+/// List the tools of upstream `id` again, on its connection `serial`, and
+/// put them in force.
+///
+/// `None` once there is nothing more to watch for: the gateway is gone (or
+/// `shutdown` says it is going), or this connection is no longer its
+/// upstream's.
+async fn relist(
+    me: &Weak<Inner>,
+    id: &str,
+    serial: u64,
+    shutdown: &mut watch::Receiver<()>,
+) -> Option<()> {
+    let started = Instant::now();
+    let (up, slot, timeout, client) = {
+        let gw = Gateway::upgrade(me)?;
+        let g = gw.inner.governance.load();
+        let slot = g.upstreams.iter().find(|slot| slot.id == id)?;
+        let up = slot.conn.as_ref().filter(|up| up.serial == serial)?;
+        let timeout = g
+            .upstream_timeout
+            .map_or(RELIST_TIMEOUT, |t| t.min(RELIST_TIMEOUT));
+        let client = Arc::clone(&gw.inner.client_info);
+        (Arc::clone(up), slot.clone(), timeout, client)
+    };
+    // No hold on the gateway while the upstream answers: dropping it must
+    // still close everything at once.
+    let tools = tokio::select! {
+        tools = list_tools(&slot, &up, &client, timeout) => tools,
+        _ = shutdown.changed() => return None,
+    };
+    drop(up);
+    let gw = Gateway::upgrade(me)?;
+    match tools {
+        Ok(tools) => gw.put_tools(id, serial, tools, started.elapsed()).await,
+        Err(why) => eprintln!(
+            "mcpdef: upstream '{id}' said its tools changed, but listing them again failed: \
+             {why}; it keeps the tools it had"
+        ),
+    }
+    Some(())
+}
+
+/// Wait for word that upstream `id`'s tools changed, on its connection
+/// `serial`, passing on, as it comes, word that its prompts or its resources
+/// did, and that a resource a listen stream holds did: no re-list follows
+/// that, as the gateway holds none of those. `false` once the connection is
+/// gone.
+async fn heard(
+    notices: &mut broadcast::Receiver<Message>,
+    me: &Weak<Inner>,
+    id: &str,
+    serial: u64,
+) -> bool {
+    let tell = |kind: &str| {
+        if let Some(gw) = Gateway::upgrade(me) {
+            gw.heard_list_changed(id, serial, kind);
+        }
+    };
     loop {
         match notices.recv().await {
-            Ok(notice) if notice.method() == Some(method::TOOLS_LIST_CHANGED) => return true,
-            Ok(_) => {}
-            // Some went unread, and any of them may have been it.
-            Err(RecvError::Lagged(_)) => return true,
+            Ok(notice) => match notice.method() {
+                Some(method::TOOLS_LIST_CHANGED) => return true,
+                Some(kind @ (method::PROMPTS_LIST_CHANGED | method::RESOURCES_LIST_CHANGED)) => {
+                    tell(kind);
+                }
+                Some(method::RESOURCES_UPDATED) => {
+                    let uri = notice.params.as_ref().and_then(|p| p.get("uri"));
+                    if let Some(gw) = Gateway::upgrade(me) {
+                        match uri.and_then(Value::as_str) {
+                            Some(uri) => gw.heard_resource_updated(id, serial, uri),
+                            // Word that names none: its stream opened again,
+                            // and what it said meanwhile went unheard.
+                            None => gw.heard_resources_missed(id, serial),
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // Some went unread, and any of them may have been any of these.
+            Err(RecvError::Lagged(_)) => {
+                tell(method::PROMPTS_LIST_CHANGED);
+                tell(method::RESOURCES_LIST_CHANGED);
+                if let Some(gw) = Gateway::upgrade(me) {
+                    gw.heard_resources_missed(id, serial);
+                }
+                return true;
+            }
             Err(RecvError::Closed) => return false,
         }
     }

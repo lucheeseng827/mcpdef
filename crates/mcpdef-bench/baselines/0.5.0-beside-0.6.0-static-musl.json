@@ -1,0 +1,325 @@
+{
+  "schema": 1,
+  "generated_at_unix": 1795048983,
+  "mcpdef_version": "mcpdef 0.5.0  ·  MCP gateway & governance plane",
+  "commit": "872ff093ea7770017f1ec9b4279af3b629c5b14b",
+  "note": "4-vCPU cloud VM (Intel Xeon @ 2.10GHz), 15.7 GiB; MCPdef 0.5.0's gateway, static-musl build, Rust 1.99.0; full run 1 of 3, alternating builds and versions",
+  "machine": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpus": 4,
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "mem_total_kb": 16473760
+  },
+  "params": {
+    "quick": false,
+    "warmup": 300,
+    "requests": 3000,
+    "concurrency": [
+      1,
+      16
+    ],
+    "slow_ms": 5000,
+    "neighbour_upstreams": 20,
+    "neighbour_concurrency": 8,
+    "neighbour_alone_ms": 5000,
+    "neighbour_beside_ms": 15000,
+    "idle_upstreams": 10,
+    "idle_load_requests": 1000
+  },
+  "scenarios": {
+    "allowed": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 19,
+          "p50_us": 70,
+          "p90_us": 93,
+          "p99_us": 156,
+          "max_us": 509,
+          "mean_us": 74,
+          "rps": 13233.207999708904
+        },
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 142,
+          "p50_us": 163,
+          "p90_us": 192,
+          "p99_us": 281,
+          "max_us": 569,
+          "mean_us": 168,
+          "rps": 5900.515027240888
+        },
+        "added_p50_us": 93,
+        "added_p99_us": 125,
+        "ratio_p50": 2.3285714285714287,
+        "ratio_p99": 1.8012820512820513
+      },
+      {
+        "concurrency": 16,
+        "direct": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 77,
+          "p50_us": 300,
+          "p90_us": 401,
+          "p99_us": 497,
+          "max_us": 705,
+          "mean_us": 302,
+          "rps": 52532.900041973786
+        },
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 191,
+          "p50_us": 751,
+          "p90_us": 1238,
+          "p99_us": 1754,
+          "max_us": 5304,
+          "mean_us": 813,
+          "rps": 19562.192268376064
+        },
+        "added_p50_us": 451,
+        "added_p99_us": 1257,
+        "ratio_p50": 2.5033333333333334,
+        "ratio_p99": 3.5291750503018107
+      }
+    ],
+    "allowed_bearer": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 21,
+          "p50_us": 70,
+          "p90_us": 84,
+          "p99_us": 133,
+          "max_us": 330,
+          "mean_us": 71,
+          "rps": 13746.490520969997
+        },
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 161,
+          "p50_us": 177,
+          "p90_us": 207,
+          "p99_us": 289,
+          "max_us": 2244,
+          "mean_us": 185,
+          "rps": 5371.143384994787
+        },
+        "added_p50_us": 107,
+        "added_p99_us": 156,
+        "ratio_p50": 2.5285714285714285,
+        "ratio_p99": 2.172932330827068
+      },
+      {
+        "concurrency": 16,
+        "direct": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 72,
+          "p50_us": 282,
+          "p90_us": 384,
+          "p99_us": 501,
+          "max_us": 644,
+          "mean_us": 290,
+          "rps": 54691.88859677951
+        },
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 219,
+          "p50_us": 910,
+          "p90_us": 1524,
+          "p99_us": 2981,
+          "max_us": 6593,
+          "mean_us": 994,
+          "rps": 16028.330651446335
+        },
+        "added_p50_us": 628,
+        "added_p99_us": 2480,
+        "ratio_p50": 3.226950354609929,
+        "ratio_p99": 5.950099800399202
+      }
+    ],
+    "allowed_bearer_fsync": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 22,
+          "p50_us": 70,
+          "p90_us": 83,
+          "p99_us": 131,
+          "max_us": 167,
+          "mean_us": 71,
+          "rps": 13925.362766376176
+        },
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 333,
+          "p50_us": 537,
+          "p90_us": 728,
+          "p99_us": 1053,
+          "max_us": 3649,
+          "mean_us": 566,
+          "rps": 1763.6318938128713
+        },
+        "added_p50_us": 467,
+        "added_p99_us": 922,
+        "ratio_p50": 7.671428571428572,
+        "ratio_p99": 8.038167938931299
+      },
+      {
+        "concurrency": 16,
+        "direct": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 76,
+          "p50_us": 300,
+          "p90_us": 410,
+          "p99_us": 538,
+          "max_us": 1500,
+          "mean_us": 307,
+          "rps": 51585.22248448531
+        },
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 426,
+          "p50_us": 1671,
+          "p90_us": 2500,
+          "p99_us": 3585,
+          "max_us": 5011,
+          "mean_us": 1751,
+          "rps": 9120.966572907082
+        },
+        "added_p50_us": 1371,
+        "added_p99_us": 3047,
+        "ratio_p50": 5.57,
+        "ratio_p99": 6.663568773234201
+      }
+    ],
+    "denied": [
+      {
+        "concurrency": 1,
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 65,
+          "p50_us": 76,
+          "p90_us": 85,
+          "p99_us": 119,
+          "max_us": 826,
+          "mean_us": 77,
+          "rps": 12753.44452681847
+        },
+        "ratio_p50_vs_direct": 1.0857142857142856,
+        "added_p50_us": 6,
+        "added_p99_us": -37
+      },
+      {
+        "concurrency": 16,
+        "gateway": {
+          "n": 3000,
+          "errors": 0,
+          "min_us": 50,
+          "p50_us": 438,
+          "p90_us": 721,
+          "p99_us": 1208,
+          "max_us": 3141,
+          "mean_us": 476,
+          "rps": 33380.13153596605
+        },
+        "ratio_p50_vs_direct": 1.46,
+        "added_p50_us": 138,
+        "added_p99_us": 711
+      }
+    ],
+    "slow_neighbour": [
+      {
+        "transport": "http",
+        "upstreams": 20,
+        "slow_ms": 5000,
+        "concurrency": 8,
+        "alone": {
+          "n": 87089,
+          "errors": 0,
+          "min_us": 90,
+          "p50_us": 423,
+          "p90_us": 684,
+          "p99_us": 1053,
+          "max_us": 8588,
+          "mean_us": 458,
+          "rps": 17414.277565316886
+        },
+        "beside_slow": {
+          "n": 259386,
+          "errors": 0,
+          "min_us": 92,
+          "p50_us": 426,
+          "p90_us": 687,
+          "p99_us": 1096,
+          "max_us": 8882,
+          "mean_us": 461,
+          "rps": 17290.02781509978
+        },
+        "slow_calls_completed": 4,
+        "ratio_p50": 1.0070921985815602,
+        "ratio_p99": 1.0408357075023742
+      },
+      {
+        "transport": "stdio",
+        "upstreams": 20,
+        "slow_ms": 5000,
+        "concurrency": 8,
+        "alone": {
+          "n": 105523,
+          "errors": 0,
+          "min_us": 76,
+          "p50_us": 337,
+          "p90_us": 555,
+          "p99_us": 1280,
+          "max_us": 5908,
+          "mean_us": 378,
+          "rps": 21102.438937212828
+        },
+        "beside_slow": {
+          "n": 329410,
+          "errors": 0,
+          "min_us": 70,
+          "p50_us": 328,
+          "p90_us": 531,
+          "p99_us": 1126,
+          "max_us": 7079,
+          "mean_us": 363,
+          "rps": 21957.47177986729
+        },
+        "slow_calls_completed": 4,
+        "ratio_p50": 0.973293768545994,
+        "ratio_p99": 0.8796875
+      }
+    ],
+    "idle_rss": {
+      "upstreams": 10,
+      "console": true,
+      "idle_rss_kb": 10116,
+      "idle_hwm_kb": 10116,
+      "idle_anon_kb": 2168,
+      "idle_file_kb": 7948,
+      "after_load_rss_kb": 11052,
+      "after_load_hwm_kb": 11052,
+      "after_load_anon_kb": 3040,
+      "after_load_file_kb": 8012,
+      "load_requests": 1000
+    }
+  }
+}

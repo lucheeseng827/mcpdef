@@ -44,6 +44,12 @@ audit  = "./mcpdef-audit/audit.log"  # append-only, hash-linked ledger
                                    #   (audited as `upstream-timeout`) instead of hanging the gateway.
                                    #   Also bounds each upstream's opening, at startup and on every
                                    #   restart: one that does not open in time starts down and is retried.
+# input_capabilities = ["elicitation", "roots"]
+                                   # what a 2025-11-25 server is told it may ask the client for:
+                                   #   "elicitation", "sampling", "roots". MCPdef relays such a request
+                                   #   to a 2025-11-25 client on stdio that declared it can answer it,
+                                   #   and refuses every other. Nothing by default.
+# input_timeout_ms = 600000        # how long the client may take to answer one (a person may be).
 # watch_config = true              # reload when this file, or a file it names, changes (checked
                                    #   every 30 s). `kill -HUP` reloads either way. A reload applies
                                    #   whole or not at all, and never drops a call in flight.

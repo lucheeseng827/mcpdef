@@ -298,6 +298,7 @@ impl Setup {
                 pins,
                 pin_accept: cfg.gateway.pin_accept.severity(),
                 tool_prefixes: cfg.tool_prefixes(),
+                input: None,
                 upstreams,
             })
             .await;

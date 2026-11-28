@@ -34,7 +34,16 @@
 //! - `--asks`: also list an `ask` tool (prefixed too). A call to it with
 //!   `{"method": M}` sends the client a request `M` of the server's own, as a
 //!   2025-11-25 server asks for an elicitation, waits for the answer, and
-//!   gives it back as the call's text: `answered: <result or error>`.
+//!   gives it back as the call's text: `answered: <result or error>`. It is
+//!   sent with `{"params": P}`'s `P`, if the call gives one. A call with
+//!   `{"asks": [{"method": M, "params": P}, ...]}` asks each in turn, and
+//!   answers with each answer, joined by `; `. And a `told`
+//!   tool, which answers `told: <capabilities>`, what the client's
+//!   `initialize` said it can be asked for. It asks whatever it was told;
+//! - `--roots-on-initialized`: once told the client is initialized, ask it
+//!   for its roots, and wait for the answer before reading anything else, as
+//!   a server that needs its roots before it serves does. A `rooted` tool
+//!   (prefixed too) answers `rooted: <result or error>`.
 //!
 //! And the modern side takes `--mrtr`: also list a `greet_v2` tool, which
 //! needs the user's name. It asks for it in an `InputRequiredResult`, an
@@ -107,6 +116,7 @@ fn main() {
     let out_of_order = std::env::args().any(|a| a == "--out-of-order");
     let grows = std::env::args().any(|a| a == "--grows");
     let asks = std::env::args().any(|a| a == "--asks");
+    let roots_on_initialized = std::env::args().any(|a| a == "--roots-on-initialized");
     // A server with one resource and one prompt as well as its tools, so a
     // gateway in front of it has something other than tools to carry — and a
     // test can tell whether it carried them.
@@ -117,13 +127,23 @@ fn main() {
     }
     if asks {
         legacy.tools.push(serde_json::json!({ "name": format!("{}ask", legacy.prefix), "description": "ask the client for something", "inputSchema": { "type": "object" } }));
+        legacy.tools.push(serde_json::json!({ "name": format!("{}told", legacy.prefix), "description": "say what the client said it can be asked for", "inputSchema": { "type": "object" } }));
     }
+    if roots_on_initialized {
+        legacy.tools.push(serde_json::json!({ "name": format!("{}rooted", legacy.prefix), "description": "say what the client answered for its roots", "inputSchema": { "type": "object" } }));
+    }
+    // What the client's `initialize` said it can be asked for.
+    let mut told = serde_json::Value::Null;
+    // What the client answered for its roots, once asked.
+    let mut rooted = serde_json::Value::Null;
     if let Some(ms) = arg("--start-delay-ms").and_then(|v| v.parse().ok()) {
         std::thread::sleep(Duration::from_millis(ms));
     }
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
-    while let Some(line) = lines.next() {
+    // Lines read while it waited for an answer of its own, handled after.
+    let mut backlog: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    while let Some(line) = backlog.pop_front().map(Ok).or_else(|| lines.next()) {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
@@ -135,6 +155,58 @@ fn main() {
             continue;
         }
         if silent_on_initialize && msg.method() == Some(method::INITIALIZE) {
+            continue;
+        }
+        if msg.method() == Some(method::INITIALIZE) {
+            told = msg
+                .params
+                .as_ref()
+                .and_then(|p| p.get("capabilities"))
+                .cloned()
+                .unwrap_or_default();
+        }
+        if roots_on_initialized && msg.method() == Some(method::INITIALIZED) {
+            let ours = mcpdef_core::Id::Str("roots-1".into());
+            emit(Some(Message::request(ours.clone(), "roots/list", None)));
+            for line in lines.by_ref() {
+                let Ok(line) = line else { break };
+                match Message::from_json_line(&line) {
+                    Ok(reply) if reply.is_response() && reply.id.as_ref() == Some(&ours) => {
+                        rooted = reply.result.or(reply.error).unwrap_or_default();
+                        break;
+                    }
+                    // What its client sent meanwhile waits its turn.
+                    _ => backlog.push_back(line),
+                }
+            }
+            continue;
+        }
+        if roots_on_initialized
+            && msg.method() == Some(method::TOOLS_CALL)
+            && msg.tool_name() == Some(&format!("{}rooted", legacy.prefix))
+        {
+            let Some(id) = msg.id.clone() else { continue };
+            emit(Some(Message::result(
+                id,
+                serde_json::json!({
+                    "content": [{ "type": "text", "text": format!("rooted: {rooted}") }],
+                    "isError": false
+                }),
+            )));
+            continue;
+        }
+        if asks
+            && msg.method() == Some(method::TOOLS_CALL)
+            && msg.tool_name() == Some(&format!("{}told", legacy.prefix))
+        {
+            let Some(id) = msg.id.clone() else { continue };
+            emit(Some(Message::result(
+                id,
+                serde_json::json!({
+                    "content": [{ "type": "text", "text": format!("told: {told}") }],
+                    "isError": false
+                }),
+            )));
             continue;
         }
         if with_resources {
@@ -174,39 +246,55 @@ fn main() {
             && msg.tool_name() == Some(&format!("{}ask", legacy.prefix))
         {
             let Some(id) = msg.id.clone() else { continue };
-            let asked = msg
+            let arguments = msg
                 .params
                 .as_ref()
-                .and_then(|p| p["arguments"]["method"].as_str())
-                .unwrap_or(method::ELICITATION_CREATE)
-                .to_string();
-            let params = (asked == method::ELICITATION_CREATE).then(|| {
-                serde_json::json!({
-                    "message": "What is your name?",
-                    "requestedSchema": { "type": "object", "properties": { "name": { "type": "string" } } },
-                })
-            });
-            let ours = mcpdef_core::Id::Str("ask-1".into());
-            emit(Some(Message::request(ours.clone(), asked, params)));
-            // The answer comes as a line of its own, among whatever else does.
-            let mut answered = None;
-            for line in lines.by_ref() {
-                let Ok(line) = line else { break };
-                let Ok(reply) = Message::from_json_line(&line) else {
-                    continue;
-                };
-                if reply.is_response() && reply.id.as_ref() == Some(&ours) {
-                    answered = Some(reply);
-                    break;
-                }
-            }
-            let text = match answered {
-                Some(reply) => format!(
-                    "answered: {}",
-                    reply.result.or(reply.error).unwrap_or_default()
-                ),
-                None => "not answered".to_string(),
+                .map(|p| p["arguments"].clone())
+                .unwrap_or_default();
+            // `{"asks": [{"method": M, "params": P}, ...]}` asks each in turn;
+            // otherwise the one `{"method": M, "params": P}` names.
+            let asks = match arguments.get("asks").and_then(|a| a.as_array()) {
+                Some(asks) => asks.clone(),
+                None => vec![arguments.clone()],
             };
+            let mut texts = Vec::new();
+            for (n, ask) in asks.iter().enumerate() {
+                let asked = ask["method"]
+                    .as_str()
+                    .unwrap_or(method::ELICITATION_CREATE)
+                    .to_string();
+                let params = ask.get("params").cloned().or_else(|| {
+                    (asked == method::ELICITATION_CREATE).then(|| {
+                        serde_json::json!({
+                            "message": "What is your name?",
+                            "requestedSchema": { "type": "object", "properties": { "name": { "type": "string" } } },
+                        })
+                    })
+                });
+                let ours = mcpdef_core::Id::Str(format!("ask-{}", n + 1));
+                emit(Some(Message::request(ours.clone(), asked, params)));
+                // The answer comes as a line of its own, among whatever else
+                // does.
+                let mut answered = None;
+                for line in lines.by_ref() {
+                    let Ok(line) = line else { break };
+                    let Ok(reply) = Message::from_json_line(&line) else {
+                        continue;
+                    };
+                    if reply.is_response() && reply.id.as_ref() == Some(&ours) {
+                        answered = Some(reply);
+                        break;
+                    }
+                }
+                texts.push(match answered {
+                    Some(reply) => format!(
+                        "answered: {}",
+                        reply.result.or(reply.error).unwrap_or_default()
+                    ),
+                    None => "not answered".to_string(),
+                });
+            }
+            let text = texts.join("; ");
             emit(Some(Message::result(
                 id,
                 serde_json::json!({

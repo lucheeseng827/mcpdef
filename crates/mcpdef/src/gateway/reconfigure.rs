@@ -42,8 +42,21 @@ pub struct Reconfig {
     /// Each server's tool prefix by its id, with `tool_namespace = "prefix"`;
     /// `None` lists each tool as its server names it.
     pub tool_prefixes: Option<HashMap<String, String>>,
+    /// What a 2025-11-25 server may ask the client for, and how long the
+    /// client may take to answer, or `None` to keep them as they are.
+    pub input: Option<InputSettings>,
     /// Every upstream, in the order calls should prefer them.
     pub upstreams: Vec<Planned>,
+}
+
+/// `[gateway] input_capabilities` and `input_timeout_ms`, as a
+/// [`Reconfig`] applies them: what each server it opens is told, and, with the
+/// scanner, in one step, what judges each request a server sends its client
+/// from then on.
+pub struct InputSettings {
+    /// As a 2025-11-25 server is told them at `initialize`.
+    pub capabilities: serde_json::Value,
+    pub timeout: Duration,
 }
 
 /// One upstream in a [`Reconfig`].
@@ -102,9 +115,14 @@ impl Gateway {
             pins,
             pin_accept,
             tool_prefixes,
+            input,
             upstreams,
         } = new;
         let tool_prefixes = tool_prefixes.map(Arc::new);
+        // What a server opened below is told it may ask the client for: the
+        // new settings, though they judge requests only once the scanner they
+        // go with is in force too.
+        let input = input.map(|i| (Arc::new(i.capabilities), i.timeout));
 
         // The pins first: what opens below, and every upstream kept, is judged
         // against the store as it now stands. What the old one learned since it
@@ -137,16 +155,19 @@ impl Gateway {
             .filter(|(_, p)| p.changed || !had.contains_key(p.server.id.as_str()))
             .map(|(i, _)| i)
             .collect();
-        let client = Arc::clone(&self.inner.client_info);
         let mut opened: HashMap<usize, anyhow::Result<Opened>> = HashMap::new();
         {
             let mut openings = Together::new(opens.iter().map(|&i| {
                 let s = &upstreams[i].server;
                 let budget = Budget::of(upstream_timeout, s.options.spec);
-                let (client, scanner) = (&client, scanner.as_deref());
+                let mut client = self.introduction(&s.id);
+                if let Some((capabilities, _)) = &input {
+                    client.capabilities = Arc::clone(capabilities);
+                }
+                let scanner = scanner.as_deref();
                 async move {
                     let (transport, listed) =
-                        reach(&s.id, &s.connect, s.options, client, &budget).await?;
+                        reach(&s.id, &s.connect, s.options, &client, &budget).await?;
                     Ok(self
                         .admit_with(scanner, &s.id, transport, listed, s.options)
                         .await)
@@ -267,6 +288,12 @@ impl Gateway {
             g.policy_rules = Arc::clone(&rules);
             g.upstream_timeout = upstream_timeout;
             g.inspect = scanner.clone();
+            // With the scanner: a request a new gate lets by is read by the
+            // scanner it was set with, never by the one before.
+            if let Some((capabilities, timeout)) = &input {
+                g.input_capabilities = Arc::clone(capabilities);
+                g.input_timeout = *timeout;
+            }
             g.prefixes = tool_prefixes.clone();
             g.reroute();
         });

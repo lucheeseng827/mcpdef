@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8e11a1c1a88ac9a459d8e3d4b05bb7459c416d192781cd0611156744bfffb37e # shrinks to case = Case { max_inflight: 1, slow_sends: false, disconnect: None }, calls = [Call { caller_id: 0, start: 0, delay: 0, answered: false, timeout: Some(4), noise: 0, send: 0 }, Call { caller_id: 0, start: 0, delay: 0, answered: true, timeout: None, noise: 0, send: 0 }]

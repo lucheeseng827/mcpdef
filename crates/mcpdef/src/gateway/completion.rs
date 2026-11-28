@@ -14,7 +14,7 @@ use super::{
     SECRET_REDACTED, URI_KEPT,
 };
 use mcpdef_audit::Attrs;
-use mcpdef_core::wire::{error_code, WireModel};
+use mcpdef_core::wire::error_code;
 use mcpdef_core::{method, Decision, Id, Message};
 use mcpdef_policy::Target;
 use serde_json::Value;
@@ -49,7 +49,6 @@ impl Gateway {
         id: Id,
         msg: Message,
         who: &Who<'_>,
-        era: WireModel,
     ) -> Message {
         let started = Instant::now();
         let reference = msg.params.as_ref().and_then(|p| p.get("ref"));
@@ -191,13 +190,6 @@ impl Gateway {
                 let rule = redacted.then_some(SECRET_REDACTED);
                 self.audit_completion_with(g, who, &decision, &slot.id, &completing, started, rule)
                     .await;
-                if era == WireModel::Modern {
-                    if let Some(result) = resp.result.as_mut().and_then(Value::as_object_mut) {
-                        result
-                            .entry("resultType")
-                            .or_insert_with(|| Value::from("complete"));
-                    }
-                }
                 resp
             }
             Err(dec) => {

@@ -8,7 +8,7 @@ use mcpdef_core::wire::{SpecSetting, WireMode};
 use mcpdef_policy::glob::{self, UriGlob};
 use mcpdef_policy::{
     ArgEdit, ArgMatch, ArgOp, Detected, EditOp, Effect, OnError, Policy, PolicyRules, Rbac,
-    ResourcePolicy, ResultEdit, Rule, ServerPolicy, Transform,
+    ResourcePolicy, ResultEdit, Rule, ServerPolicy, Transform, UrlMatch,
 };
 use mcpdef_sandbox::{EgressAllow, SandboxLimits};
 use mcpdef_secrets::{ExposeSecret, SecretRef};
@@ -20,7 +20,37 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+mod expand;
+
+/// The `--config` value that reads the config from standard input.
+pub const STDIN: &str = "-";
+
+/// Whether `path` is [`STDIN`] rather than a file.
+pub fn is_stdin(path: &Path) -> bool {
+    path.as_os_str() == STDIN
+}
+
+/// The config text read from standard input, once: a reload reads it again
+/// from here, since stdin cannot be read twice.
+static STDIN_TEXT: OnceLock<Result<String, String>> = OnceLock::new();
+
+/// The text of the config at `path`, or on standard input for [`STDIN`].
+pub fn read_text(path: &Path) -> anyhow::Result<String> {
+    if is_stdin(path) {
+        let read = STDIN_TEXT.get_or_init(|| {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map(|_| text)
+                .map_err(|e| e.to_string())
+        });
+        return read
+            .clone()
+            .map_err(|e| anyhow::anyhow!("reading the config from standard input: {e}"));
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))
+}
 
 /// Transports the config grammar accepts — all of them are served as of Phase
 /// 1.5 (stdio, Streamable HTTP, and the legacy HTTP+SSE bridge).
@@ -390,7 +420,7 @@ fn json_number(value: &toml::Value) -> Result<serde_json::Number, String> {
 }
 
 /// One argument predicate in a `[[policy]]` rule. Exactly one of `equals` /
-/// `glob` / `contains` / `exists` selects the operator.
+/// `glob` / `contains` / `exists` / `url` selects the operator.
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct ArgMatchConfig {
     pub path: String,
@@ -402,11 +432,37 @@ pub struct ArgMatchConfig {
     pub contains: Option<String>,
     #[serde(default)]
     pub exists: Option<bool>,
+    /// The value is a URL with one of these hosts (and schemes, and ports).
+    #[serde(default)]
+    pub url: Option<UrlMatchConfig>,
+}
+
+/// The `url` operator of an argument predicate (D-07): the value parsed as a
+/// URL, matched on its host, scheme and port ([`UrlMatch`]).
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UrlMatchConfig {
+    /// `example.com` exactly, `*.example.com` one more label, `.example.com`
+    /// the name and every name under it, or an IP address.
+    pub hosts: Vec<String>,
+    /// Unset: `http` and `https`.
+    #[serde(default)]
+    pub schemes: Option<Vec<String>>,
+    /// Unset: any port.
+    #[serde(default)]
+    pub ports: Option<Vec<u16>>,
+}
+
+impl UrlMatchConfig {
+    fn build(&self) -> Result<UrlMatch, String> {
+        UrlMatch::new(&self.hosts, self.schemes.as_deref(), self.ports.as_deref())
+    }
 }
 
 impl ArgMatchConfig {
     /// Resolve the configured operator (precedence equals → glob → contains →
-    /// exists). `None` if the predicate names no operator (rejected by `validate`).
+    /// exists → url). `None` if the predicate names no operator, or a `url`
+    /// that does not build: both are refused by `validate`.
     fn to_arg_match(&self) -> Option<ArgMatch> {
         let op = if let Some(v) = &self.equals {
             ArgOp::Equals(v.clone())
@@ -416,6 +472,8 @@ impl ArgMatchConfig {
             ArgOp::Contains(v.clone())
         } else if self.exists == Some(true) {
             ArgOp::Exists
+        } else if let Some(url) = &self.url {
+            ArgOp::Url(url.build().ok()?)
         } else {
             return None;
         };
@@ -585,7 +643,8 @@ pub struct GatewayConfig {
     pub rate_limit: RateLimitConfig,
     /// Per-call upstream response timeout (ms). A wedged upstream that does not
     /// reply within this bound is failed (and audited) instead of hanging the
-    /// gateway. `0` / unset = no timeout.
+    /// gateway. Unset = [`crate::gateway::DEFAULT_UPSTREAM_TIMEOUT`] (five
+    /// minutes); `0` = no timeout.
     #[serde(default)]
     pub upstream_timeout_ms: Option<u64>,
     /// Extra Origins allowed on the downstream HTTP listener (`mcpdef run --http`)
@@ -598,6 +657,26 @@ pub struct GatewayConfig {
     /// `503` + `Retry-After` (load-shedding, ARCHITECTURE §5b). Unset = unlimited.
     #[serde(default)]
     pub max_inflight: Option<usize>,
+    /// The most `subscriptions/listen` streams open at once, every client's
+    /// together, over HTTP and stdio: past it, a new one is refused with
+    /// `-32000`. Unset = [`crate::gateway::DEFAULT_MAX_SUBSCRIPTIONS`].
+    #[serde(default)]
+    pub max_subscriptions: Option<usize>,
+    /// What a 2025-11-25 server is told, at `initialize`, that MCPdef's
+    /// client may be asked for: any of `elicitation`, `sampling` and `roots`.
+    /// Such a server asks with a request of its own, which MCPdef relays to a
+    /// 2025-11-25 client on stdio that declared it can answer it. A request
+    /// for one not named here is refused `-32601`, as is every one while this
+    /// is empty, the default. A 2026-07-28 server is told on each request
+    /// what the client itself declared, and is not bound by this.
+    #[serde(default)]
+    pub input_capabilities: Vec<InputCapability>,
+    /// How long a request relayed to the client may wait for its answer (ms),
+    /// since a person may be answering it. Past it, the server is answered
+    /// `-32603`. The calls on that server do not count the wait against
+    /// `upstream_timeout_ms`. Unset: ten minutes.
+    #[serde(default)]
+    pub input_timeout_ms: Option<u64>,
     /// What the HTTP listener requires of every request (`[gateway.auth]`),
     /// when `enabled`: a valid bearer token (OAuth 2.1, as a Resource Server),
     /// a client certificate, or both.
@@ -1068,6 +1147,30 @@ fn hostname_problem(name: &str) -> Option<String> {
     }
 }
 
+/// `[gateway] input_capabilities`: what a 2025-11-25 server may ask MCPdef's
+/// client for, with a request of its own.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InputCapability {
+    /// `elicitation/create`: a question for the user, in a form.
+    Elicitation,
+    /// `sampling/createMessage`: a completion from the client's model.
+    Sampling,
+    /// `roots/list`: the client's roots.
+    Roots,
+}
+
+impl InputCapability {
+    /// The capability's name, as a client declares it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InputCapability::Elicitation => "elicitation",
+            InputCapability::Sampling => "sampling",
+            InputCapability::Roots => "roots",
+        }
+    }
+}
+
 /// `[gateway] pin_accept`: the worst grade of drift a pin takes in its stride.
 /// There is no `breaking`: a gateway that takes those is not pinning.
 #[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
@@ -1492,8 +1595,48 @@ impl GatewayConfig {
         (per_tool, global)
     }
 
-    /// The per-call upstream timeout, if configured (> 0).
+    /// The most listen streams open at once (`max_subscriptions`).
+    pub fn max_subscriptions(&self) -> usize {
+        self.max_subscriptions
+            .unwrap_or(crate::gateway::DEFAULT_MAX_SUBSCRIPTIONS)
+    }
+
+    /// What `input_capabilities` names, as a 2025-11-25 server is told it at
+    /// `initialize`: `{"elicitation": {}, …}`, each with nothing more. So an
+    /// elicitation is in a form, sampling uses no tools, and the roots are
+    /// not said to change.
+    pub fn input_capabilities(&self) -> serde_json::Value {
+        let named = self
+            .input_capabilities
+            .iter()
+            .map(|c| (c.as_str().to_string(), serde_json::json!({})));
+        serde_json::Value::Object(named.collect())
+    }
+
+    /// How long a request relayed to the client waits for its answer
+    /// (`input_timeout_ms`).
+    pub fn input_timeout(&self) -> std::time::Duration {
+        self.input_timeout_ms.map_or(
+            crate::gateway::DEFAULT_INPUT_TIMEOUT,
+            std::time::Duration::from_millis,
+        )
+    }
+
+    /// The per-call upstream timeout: the configured one, the default
+    /// ([`crate::gateway::DEFAULT_UPSTREAM_TIMEOUT`]) where it is unset, and
+    /// none where it is `0`.
     pub fn upstream_timeout(&self) -> Option<std::time::Duration> {
+        match self.upstream_timeout_ms {
+            None => Some(crate::gateway::DEFAULT_UPSTREAM_TIMEOUT),
+            Some(0) => None,
+            Some(ms) => Some(std::time::Duration::from_millis(ms)),
+        }
+    }
+
+    /// The per-call upstream timeout the config itself sets (> 0), for the
+    /// commands that wait a shorter time of their own where it sets none
+    /// (`doctor --wait`, the console's test of a server).
+    pub fn upstream_timeout_set(&self) -> Option<std::time::Duration> {
         self.upstream_timeout_ms
             .filter(|&ms| ms > 0)
             .map(std::time::Duration::from_millis)
@@ -2630,16 +2773,40 @@ impl Config {
     /// [`Config::load`], and the text the config was parsed from.
     pub fn load_text(path: impl AsRef<Path>) -> anyhow::Result<(Self, String)> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
+        let text = read_text(path)?;
         let config =
             Self::parse(&text).with_context(|| format!("parsing TOML {}", path.display()))?;
         Ok((config, text))
     }
 
-    /// A config from its TOML text.
+    /// A config from its TOML text, with `${VAR}` in its string values read
+    /// from the environment ([`expand`]): an unset variable is an error.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Self::parse_with(text, &|name| std::env::var(name).ok())
+    }
+
+    /// [`Config::parse`], with variables from `lookup` rather than the
+    /// environment.
+    pub fn parse_with(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        if !expand::wanted(text) {
+            return Self::parse_literal(text);
+        }
+        let expanded = expand::expand(text, lookup).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Self::parse_literal(&expanded)
+    }
+
+    /// A config from its TOML text exactly as written: `${VAR}` stays as it
+    /// is. For what must not read the environment: the console's validation of
+    /// posted text, which reads nothing it names.
+    pub fn parse_literal(text: &str) -> anyhow::Result<Self> {
         Ok(toml::from_str(text)?)
+    }
+
+    /// A config that a signed bundle holds (`--bundle-trust`): what runs must
+    /// be exactly what was signed, so `${VAR}` is refused, not expanded.
+    pub fn parse_held(text: &str) -> anyhow::Result<Self> {
+        expand::refuse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Self::parse_literal(text)
     }
 
     /// The files this config reads as input, besides itself: a JWKS file,
@@ -3374,6 +3541,20 @@ impl Config {
     /// Structural validation. Returns the list of problems (empty = valid).
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
+        if self.gateway.max_subscriptions == Some(0) {
+            errs.push(
+                "[gateway] max_subscriptions must be at least 1 (0 would refuse every listen \
+                 stream)"
+                    .to_string(),
+            );
+        }
+        if self.gateway.input_timeout_ms == Some(0) {
+            errs.push(
+                "[gateway] input_timeout_ms must be at least 1 (0 would refuse every request \
+                 relayed to the client)"
+                    .to_string(),
+            );
+        }
         if self.servers.is_empty() {
             errs.push(
                 "no [[server]] entries — the gateway must front at least one upstream".to_string(),
@@ -3798,13 +3979,22 @@ impl Config {
                     a.glob.is_some(),
                     a.contains.is_some(),
                     a.exists == Some(true),
+                    a.url.is_some(),
                 ]
                 .iter()
                 .filter(|b| **b)
                 .count();
                 if ops != 1 {
                     errs.push(format!(
-                        "[[policy]] rule '{}' arg '{}' must name exactly one of equals/glob/contains/exists (found {ops})",
+                        "[[policy]] rule '{}' arg '{}' must name exactly one of equals/glob/contains/exists/url (found {ops})",
+                        r.name, a.path
+                    ));
+                }
+                // A `url` that does not build would be dropped from the rule,
+                // which for an allow is wider and for a deny is narrower: refuse it.
+                if let Some(Err(e)) = a.url.as_ref().map(UrlMatchConfig::build) {
+                    errs.push(format!(
+                        "[[policy]] rule '{}' arg '{}' url: {e}",
                         r.name, a.path
                     ));
                 }
@@ -4449,6 +4639,54 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("profile 'ghost'")));
     }
 
+    /// What a 2025-11-25 server may ask the client for is named, and nothing
+    /// is by default; a relayed request waits ten minutes unless told
+    /// otherwise, and never no time at all.
+    #[test]
+    fn input_capabilities_and_timeout() {
+        let parse = |gateway: &str| -> Config {
+            toml::from_str(&format!(
+                "[gateway]\n{gateway}\n[[server]]\nid = \"x\"\ntransport = \"stdio\"\n\
+                 command = [\"true\"]\n"
+            ))
+            .unwrap()
+        };
+        let unset = parse("");
+        assert_eq!(unset.gateway.input_capabilities(), serde_json::json!({}));
+        assert_eq!(
+            unset.gateway.input_timeout(),
+            std::time::Duration::from_secs(600)
+        );
+        assert!(unset.validate().is_empty());
+
+        let set =
+            parse("input_capabilities = [\"elicitation\", \"roots\"]\ninput_timeout_ms = 1500");
+        assert_eq!(
+            set.gateway.input_capabilities(),
+            serde_json::json!({ "elicitation": {}, "roots": {} })
+        );
+        assert_eq!(
+            set.gateway.input_timeout(),
+            std::time::Duration::from_millis(1500)
+        );
+        assert!(set.validate().is_empty());
+
+        let never = parse("input_timeout_ms = 0");
+        assert_eq!(
+            never.validate(),
+            [
+                "[gateway] input_timeout_ms must be at least 1 (0 would refuse every request \
+              relayed to the client)"
+            ]
+        );
+        // Only what a server may ask its client for.
+        let unknown = toml::from_str::<Config>(
+            "[gateway]\ninput_capabilities = [\"tools\"]\n[[server]]\nid = \"x\"\n\
+             transport = \"stdio\"\ncommand = [\"true\"]\n",
+        );
+        assert!(unknown.is_err());
+    }
+
     #[test]
     fn rate_limit_settings_default_burst_and_timeout() {
         let cfg: Config = toml::from_str(
@@ -4474,6 +4712,106 @@ mod tests {
             cfg.gateway.upstream_timeout(),
             Some(std::time::Duration::from_millis(2000))
         );
+    }
+
+    /// `${VAR}` reaches the parsed config (D-09); the literal and held parses
+    /// never read it, and a held one refuses it.
+    #[test]
+    fn variables_are_expanded_unless_literal_or_held() {
+        let text = "[gateway]\nlisten = \"127.0.0.1:${P}\"\n[[server]]\nid = \"x\"\n\
+                    transport = \"streamable-http\"\nurl = \"${U}\"\n";
+        let env = |name: &str| match name {
+            "P" => Some("9000".to_string()),
+            "U" => Some("https://up.example/mcp".to_string()),
+            _ => None,
+        };
+        let cfg = Config::parse_with(text, &env).unwrap();
+        assert_eq!(cfg.gateway.listen, "127.0.0.1:9000");
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+
+        let literal = Config::parse_literal(text).unwrap();
+        assert_eq!(literal.gateway.listen, "127.0.0.1:${P}");
+
+        let held = Config::parse_held(text).unwrap_err().to_string();
+        assert!(held.contains("held to a signed bundle"), "{held}");
+
+        let unset = Config::parse_with(text, &|_| None).unwrap_err().to_string();
+        assert!(
+            unset.contains("gateway.listen: reads `${P}`, and P is not set"),
+            "{unset}"
+        );
+
+        // No `${` at all: the text is parsed as it always was.
+        assert!(Config::parse_with("[gateway]\n", &|_| unreachable!()).is_ok());
+    }
+
+    /// A `url` predicate (D-07) is one operator, builds into the rule, and a
+    /// host that is not one stops the config rather than being dropped.
+    #[test]
+    fn a_url_predicate_is_an_operator_and_is_checked() {
+        let with = |pred: &str| -> Config {
+            toml::from_str(&format!(
+                "[gateway]\n[[server]]\nid = \"b\"\ntransport = \"stdio\"\ncommand = [\"true\"]\n\
+                 [[policy]]\nname = \"nav\"\neffect = \"allow\"\ntools = [\"browser_navigate\"]\n\
+                 args = [ {pred} ]\n"
+            ))
+            .unwrap()
+        };
+        let ok = with(
+            "{ path = \"url\", url = { hosts = [\"example.com\", \".docs.example.com\"], \
+             schemes = [\"https\"], ports = [443] } }",
+        );
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+
+        let bad = with("{ path = \"url\", url = { hosts = [\"https://example.com\"] } }");
+        assert!(
+            bad.validate().iter().any(|e| e.contains("url: host")),
+            "{:?}",
+            bad.validate()
+        );
+
+        let two = with("{ path = \"url\", glob = \"x\", url = { hosts = [\"example.com\"] } }");
+        assert!(
+            two.validate().iter().any(|e| e.contains("found 2")),
+            "{:?}",
+            two.validate()
+        );
+
+        let unknown = toml::from_str::<Config>(
+            "[gateway]\n[[policy]]\nname = \"n\"\neffect = \"deny\"\n\
+             args = [ { path = \"u\", url = { host = [\"example.com\"] } } ]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unknown.contains("unknown field `host`"), "{unknown}");
+    }
+
+    /// Unset is bounded (an unattended run must not hang on a wedged
+    /// upstream), `0` is the only way to wait for ever, and the commands with
+    /// a shorter wait of their own see only what the config itself sets.
+    #[test]
+    fn upstream_timeout_is_bounded_unless_set_to_zero() {
+        let parse = |gateway: &str| -> Config {
+            toml::from_str(&format!(
+                "[gateway]\n{gateway}\n[[server]]\nid = \"x\"\ntransport = \"stdio\"\ncommand = [\"true\"]\n"
+            ))
+            .unwrap()
+        };
+        let unset = parse("");
+        assert_eq!(
+            unset.gateway.upstream_timeout(),
+            Some(crate::gateway::DEFAULT_UPSTREAM_TIMEOUT)
+        );
+        assert_eq!(unset.gateway.upstream_timeout_set(), None);
+
+        let off = parse("upstream_timeout_ms = 0");
+        assert_eq!(off.gateway.upstream_timeout(), None);
+        assert_eq!(off.gateway.upstream_timeout_set(), None);
+
+        let set = parse("upstream_timeout_ms = 1500");
+        let ms = Some(std::time::Duration::from_millis(1500));
+        assert_eq!(set.gateway.upstream_timeout(), ms);
+        assert_eq!(set.gateway.upstream_timeout_set(), ms);
     }
 
     #[test]

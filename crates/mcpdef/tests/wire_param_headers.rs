@@ -24,7 +24,8 @@ use mcpdef::listener::{serve_http_on, HttpConfig};
 use mcpdef::{Config, Gateway, HealthState};
 use mcpdef_audit::Record;
 use mcpdef_core::wire::{
-    decode_header_value, encode_header_value, error_code, header, WireMode, SPEC_2026_07_28,
+    decode_header_value, encode_header_value, error_code, header, WireMode,
+    MAX_FORWARDED_PARAM_BYTES, MAX_FORWARDED_PARAM_HEADERS, SPEC_2026_07_28,
 };
 use mcpdef_core::{method, Id, Message};
 use serde_json::{json, Value};
@@ -739,6 +740,86 @@ async fn a_hidden_tool_s_annotations_are_not_told() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["isError"], true, "{body}");
     assert!(!body.to_string().contains("mcp-param"), "{body}");
+}
+
+/// An `Mcp-Param-*` a client sends that no annotation of the tool names
+/// reaches a 2026-07-28 upstream as it came, beside the one MCPdef makes from
+/// the body: "Intermediate servers that do not recognize an `Mcp-Param-{Name}`
+/// header MUST forward it and otherwise ignore it."
+#[tokio::test]
+async fn an_unrecognised_param_header_reaches_the_upstream_as_it_came() {
+    let (url, spanner) = Spanner::start("Region").await;
+    let s = Setup::http(&url, "").await;
+    let listener = s.listen().await;
+    let encoded = encode_header_value("亞太").into_owned();
+
+    assert_called(
+        post_call(
+            &listener,
+            json!({ "region": "us-west1", "query": "SELECT 1" }),
+            &[
+                ("mcp-param-region", b"us-west1"),
+                ("mcp-param-tenant", b"acme"),
+                ("Mcp-Param-Shard", encoded.as_bytes()),
+            ],
+        )
+        .await,
+        "headers no annotation names",
+    );
+    let mut received = spanner.last_received();
+    received.sort();
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+    assert_eq!(
+        received,
+        [
+            pair("mcp-param-region", "us-west1"),
+            pair("mcp-param-shard", "亞太"),
+            pair("mcp-param-tenant", "acme"),
+        ]
+    );
+}
+
+/// Past the most MCPdef forwards, by count or by size, the call is refused
+/// with `431` and never sent, rather than sent with some of them left out.
+#[tokio::test]
+async fn too_many_unrecognised_param_headers_are_refused_whole() {
+    let (url, spanner) = Spanner::start("Region").await;
+    let s = Setup::http(&url, "").await;
+    let listener = s.listen().await;
+    let names: Vec<String> = (0..=MAX_FORWARDED_PARAM_HEADERS)
+        .map(|n| format!("mcp-param-x{n}"))
+        .collect();
+    let headers: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"v"[..])).collect();
+    let query = json!({ "query": "SELECT 1" });
+
+    let refused = |(status, body): (StatusCode, Value), why: &str| {
+        assert_eq!(
+            status,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "{why}: {body}"
+        );
+        assert_eq!(
+            body["error"]["code"],
+            error_code::INVALID_REQUEST,
+            "{why}: {body}"
+        );
+    };
+    refused(
+        post_call(&listener, query.clone(), &headers).await,
+        "one header past the most",
+    );
+    let big = vec![b'a'; MAX_FORWARDED_PARAM_BYTES];
+    refused(
+        post_call(&listener, query.clone(), &[("mcp-param-big", &big[..])]).await,
+        "one header past the most bytes",
+    );
+    assert!(spanner.received.lock().unwrap().is_empty(), "none was sent");
+
+    assert_called(
+        post_call(&listener, query, &headers[..MAX_FORWARDED_PARAM_HEADERS]).await,
+        "as many as MCPdef forwards",
+    );
+    assert_eq!(spanner.last_received().len(), MAX_FORWARDED_PARAM_HEADERS);
 }
 
 /// A `tools/call` sent as a notification is not a call: it is not checked,

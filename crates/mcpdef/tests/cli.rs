@@ -1051,6 +1051,140 @@ fn a_strict_gateway_says_so_when_it_is_ready() {
     assert!(ready.contains(" · strict · "), "{ready}");
 }
 
+/// Asked to stop with `SIGTERM`, a stdio gateway stops in order and exits,
+/// though its client keeps its input open and sends nothing more: a read of
+/// stdin still waiting does not hold it.
+#[cfg(unix)]
+#[test]
+fn a_stdio_gateway_asked_to_stop_exits_with_its_input_still_open() {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = mock_cfg(dir.path());
+    let mut child = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Held open until the test ends.
+    let _input = child.stdin.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut running = Running(child);
+    // What it says, as it says it: the upstream it starts may hold stderr
+    // open past its end.
+    let (said, says) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if said.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let next_line = || says.recv_timeout(Duration::from_secs(30)).expect("a line");
+    while !next_line().contains(" ready ") {}
+
+    let pid = running.0.id().to_string();
+    let signalled = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(signalled.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exited = loop {
+        if let Some(status) = running.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running, its input open");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exited.success(), "{exited:?}");
+    while !next_line().contains("mcpdef: stopping") {}
+}
+
+/// A stdio gateway whose stdin cannot be read fails, rather than taking it
+/// for the end of its input.
+#[cfg(unix)]
+#[test]
+fn a_stdio_gateway_whose_stdin_cannot_be_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = mock_cfg(dir.path());
+    // A directory: reading it fails.
+    let stdin = std::fs::File::open(dir.path()).unwrap();
+    let out = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .stdin(stdin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("reading stdin"), "{stderr}");
+}
+
+/// Asked to stop while its client reads none of its stdout, a stdio gateway
+/// exits once its grace is up, though a write to that stdout never ends.
+#[cfg(unix)]
+#[test]
+fn a_stdio_gateway_whose_stdout_is_full_exits_after_its_grace() {
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = mock_cfg(dir.path());
+    let mut child = Command::new(BIN)
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // Held open, and never read.
+    let _output = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut running = Running(child);
+    let (said, says) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if said.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    while !says
+        .recv_timeout(Duration::from_secs(30))
+        .expect("a line")
+        .contains(" ready ")
+    {}
+    // More answers than its stdout holds.
+    for id in 0..4000 {
+        writeln!(input, r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#).unwrap();
+    }
+    input.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let pid = running.0.id().to_string();
+    let signalled = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(signalled.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exited = loop {
+        if let Some(status) = running.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running, its stdout full");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(exited.success(), "{exited:?}");
+}
+
 // ---------------------------------------------------------------------------
 // `mcpdef version`
 // ---------------------------------------------------------------------------

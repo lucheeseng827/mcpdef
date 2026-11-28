@@ -21,14 +21,18 @@ no third-party crate to the workspace. What it measured on a named machine is in
 | `idle-rss` | Memory of the gateway process (not its children) fronting 10 stdio upstreams with the console on, its page and its overview's API loaded, idle and after a burst of calls: the resident set, and its anonymous and file-backed parts | The footprint of running it, as it is run |
 
 Every reply is checked, not just timed: a call counts only if it came back the
-way the scenario expects (a result, or a tool error for a denial). A gateway
-that got faster by answering wrongly shows up as errors, not as a speed-up.
+way the scenario expects (a result, or a tool error for a denial). A run in
+which any call did not, or which made fewer calls than it was asked to, fails:
+it writes its report, so the calls can be looked at, and exits 1. Its
+percentiles would leave those calls out, and a gateway that broke halfway, or
+got faster by answering wrongly, would read as fast.
 
 ## Running it
 
 ```sh
 make bench          # full run: ~3 minutes, report in target/bench-report.json
 make bench QUICK=1  # CI-sized: the slow neighbour at 1 s, fewer calls, ~30 s
+make bench LONG=1   # the bar's long run: 30,000 calls from one client, ~20 s
 ```
 
 Or directly, after `cargo build --release --locked -p mcpdef -p mcpdef-bench --features
@@ -36,7 +40,7 @@ mcpdef-bench/wasm` (leave out the feature, and with it Wasmtime, to build the ha
 without `wasm-instantiate`):
 
 ```sh
-./target/release/mcpdef-bench run --out report.json [--quick] \
+./target/release/mcpdef-bench run --out report.json [--quick | --long] \
     [--scenarios allowed,allowed-bearer,allowed-bearer-fsync,denied,slow-neighbour,idle-rss,wasm-instantiate] \
     [--slow-ms 5000] [--wasm-component path/to/component.wasm] \
     [--concurrency 1,16] [--neighbour-concurrency 8] [--requests 3000] \
@@ -46,6 +50,62 @@ without `wasm-instantiate`):
 By default it measures the `mcpdef` binary that sits beside it in
 `target/release/`. The stdio upstreams are the harness binary itself, run by the
 gateway as `mcpdef-bench mock-stdio --tool <name> [--delay-ms N]`.
+
+### The long run
+
+The bar's first row is a p99: an allowed call, with its token checked against
+cached keys, adds under 500 µs at p99
+([docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#the-bar)). A full run's p99
+sits at the edge of its slowest 1%, 30 of its 3,000 timed calls, and between
+runs of one binary it moves by more than a change to the build did. A long run
+times 30,000 calls from one client, so its slowest 1% is 300:
+
+```sh
+./target/release/mcpdef-bench run --long --out long.json
+```
+
+- **It times `allowed` and `allowed-bearer`** unless `--scenarios` names others:
+  the call the row is about, and the same call with no token, so that a change
+  to the tail can be told apart from the token's check. It takes about 20 s.
+- **Only the timed calls differ from a full run's.** The warm-up is the same
+  300 calls, and `--concurrency` or `--requests` still apply on top. The report
+  says it is a long run, and `compare` judges it only against other long runs.
+- **The bar's numbers are three long runs of each build, alternating builds,**
+  so that a slow stretch of the machine falls on both. `--commit` names the
+  commit the builds were made from, since a report otherwise records the
+  harness's own checkout. The loop stops at the first run that fails:
+
+  ```sh
+  built=872ff093e   # the commit both builds were made from
+  for run in 1 2 3; do
+    for build in glibc static-musl; do
+      ./target/release/mcpdef-bench run --long --mcpdef "builds/$build/mcpdef" \
+          --commit "$built" --note "$build, run $run of 3" \
+          --out "long-$build-$run.json" || break 2
+    done
+  done
+  ```
+
+- **A change to a call's path is measured beside the code before it, in one
+  session.** Build the gateway before the change and after it, and alternate
+  them run by run, as the loop above alternates builds, so that a slow stretch
+  of the host falls on both. Then set them side by side with `compare`, all
+  three runs a side:
+
+  ```sh
+  ./target/release/mcpdef-bench compare \
+      --baseline before-glibc-1.json --baseline before-glibc-2.json --baseline before-glibc-3.json \
+      --current after-glibc-1.json --current after-glibc-2.json --current after-glibc-3.json
+  ```
+
+  `compare` judges ratios by their tolerances. The bar is the added p99 itself,
+  which each run's report gives.
+- **A committed report does not stand in for the code before.** On one machine
+  type, the same code measures differently from one hour to the next, by more
+  than most changes move it. 0.5.0's gateway added +461–529 µs with a token at
+  p99 on the day its long runs were committed, and +187 to +567 µs over three
+  sessions within an hour on another day
+  ([docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#long-runs)).
 
 ### Isolation under heavy load
 
@@ -182,9 +242,11 @@ it, `offline` runs on macOS too.
   why.
 - **Two reports are compared only when they are comparable.** That means the
   same schema, OS, architecture, CPU count and CPU model, and the same run
-  parameters. A quick run is never judged against a full one. Otherwise the
-  comparison says why it will not judge, naming any parameters that differ,
-  and does not guess.
+  parameters. A quick run is never judged against a full one, nor a long run
+  against either. Otherwise the comparison says why it will not judge, naming
+  any parameters that differ, and does not guess. Two runs alike in all that
+  but with no metric in common, such as a run of `allowed` and one of
+  `allowed-bearer`, judged nothing, and the comparison says that too.
 - **A metric regresses** when it rises above its baseline by more than its
   tolerance. The tolerances were calibrated by running one binary repeatedly
   on one 4-vCPU machine: twice for the ratios, 40 times (20 full runs and 20
@@ -239,6 +301,8 @@ both runs of each side and `--require-comparable --fail-on-regression`.
 - **It also fails on three hard limits:** idle memory over 30 MB, a
   slow-neighbour p99 ratio over 1.5, and a release binary more than 10 % bigger
   than base's.
+- **And on a run, on either side, in which a call did not come back as
+  expected:** that run's percentiles would leave the call out.
 - **And it runs `first-call`** with the merge result's build, three times. It
   fails when a path takes longer than 60 s, or when a command does not do what
   README.md says.
@@ -259,10 +323,15 @@ runs on the same kind of machine:
 |---|---|
 | `serialized.json`, `serialized-quick.json` | The gateway as it was before calls ran concurrently. Measured on a 4-vCPU cloud container. They record that design's head-of-line blocking, a slow-neighbour ratio in the thousands where the concurrent gateway measures about 1×. Later runs on the same machine type are judged against them |
 | `serialized-200-clients.json` | The same gateway, the slow-neighbour scenario alone at 200 clients (`--scenarios slow-neighbour --neighbour-concurrency 200`), on the same machine type. The baseline for the heavy-load run above |
-| `release-build-glibc.json`, `release-build-static-musl.json` | The gateway after 0.4.0, as the release builds it (`opt-level = "s"` with Wasmtime's largest crates at `"z"`, and the static build on mimalloc), for `x86_64-unknown-linux-gnu` and for `x86_64-unknown-linux-musl`. Every scenario in a full run on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), the glibc one with `wasm-instantiate` too. Each is the median of three runs. The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md) |
+| `release-build-glibc.json`, `release-build-static-musl.json` | The gateway after 0.4.0, as the release builds it (`opt-level = "s"` with Wasmtime's largest crates at `"z"`, and the static build on mimalloc), for `x86_64-unknown-linux-gnu` and for `x86_64-unknown-linux-musl`. Every scenario in a full run on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), the glibc one with `wasm-instantiate` too. Each is the median of three runs. The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md) until 0.6.0's, and still its WASM row's glibc column |
 | `0.4.0-glibc.json`, `0.4.0-static-musl.json` | 0.4.0's gateway, built for `x86_64-unknown-linux-gnu` and for `x86_64-unknown-linux-musl`, every scenario in a full run on another VM of the same type. Each is the median of three runs. The numbers behind 0.4.0's page |
 | `audit-fsync-and-wasm-glibc.json`, `audit-fsync-static-musl.json`, `wasm-instantiate-static-musl.json` | The fsync and WASM rows, measured on the change that adds them, on the VM 0.4.0's numbers came from. In order: the glibc build with `allowed-bearer`, `allowed-bearer-fsync` and `wasm-instantiate`; the static gateway with the first two; and the harness itself built static, for `wasm-instantiate`, since the sandbox runs in the harness. Each is the median of three runs |
 | `first-call-static-musl.json`, `first-call-glibc.json` | `first-call`, ten runs each, of the gateway after 0.4.0 as the release builds it, for `x86_64-unknown-linux-musl` and for `x86_64-unknown-linux-gnu`, on a 4-vCPU cloud VM (Intel Xeon @ 2.80 GHz). The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#the-first-governed-call)'s first governed call. `compare` does not read them |
+| `0.5.0-long-glibc-{1,2,3}.json`, `0.5.0-long-static-musl-{1,2,3}.json` | 0.5.0's gateway (`872ff093e`) as the release builds it, for `x86_64-unknown-linux-gnu` and for `x86_64-unknown-linux-musl`: three long runs of each build, alternating builds, on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), the day 0.5.0 was released. Every run is kept, since the bar holds each run to it. Kept for the record: a VM of the same type measured the same code differently on another day |
+| `0.6.0-long-glibc-{1,2,3}.json`, `0.6.0-long-static-musl-{1,2,3}.json` | 0.6.0's gateway, measured at its last change to a call's path (`f8a2edf00`), which comes before the release's version bump, so the reports say 0.5.0. Built as the release builds it, both targets. Three long runs of each build on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), alternating with 0.5.0's builds run by run. Every run is kept. The long runs behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#long-runs) |
+| `0.5.0-beside-0.6.0-long-glibc-{1,2,3}.json`, `0.5.0-beside-0.6.0-long-static-musl-{1,2,3}.json` | 0.5.0's builds, in the same session as `0.6.0-long-*`, alternating with them |
+| `0.6.0-glibc.json`, `0.6.0-static-musl.json` | 0.6.0's gateway as above, every scenario but `wasm-instantiate` in a full run, in the same session. Each is the median of three runs. The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md) |
+| `0.5.0-beside-0.6.0-glibc.json`, `0.5.0-beside-0.6.0-static-musl.json` | 0.5.0's builds, the same, in the same session. Each is the median of three runs |
 | `ci-ubuntu-24.04.json` | *Not yet recorded.* The baseline for the scheduled CI run. To create it, run the **mcpdef bench** workflow once by hand, download its `mcpdef-bench` artifact, and commit its `bench.json` under this name |
 
 To refresh a baseline after an intended change, run the same command on the same

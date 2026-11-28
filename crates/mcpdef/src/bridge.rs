@@ -3,8 +3,9 @@
 //! or any Streamable-HTTP MCP endpoint — on the other.
 //!
 //! It is the gateway with one upstream, not a second program. The config it
-//! runs is built here, parsed by the same [`Config::parse`] a file goes
-//! through, checked by the same [`Config::validate`], and served by the same
+//! runs is built here and parsed as a file's is, but literally
+//! ([`Config::parse_literal`]: a URL given on the command line is not read
+//! for `${VAR}`), checked by the same [`Config::validate`], and served by the same
 //! [`serve_stdio`](crate::serve_stdio), so a bridge cannot drift from what
 //! `mcpdef run` does with that config. `--print-config` shows it, and a user
 //! who outgrows the bridge can save it as a file and carry on from there.
@@ -111,7 +112,7 @@ impl Bridge {
     /// The config this bridge runs, parsed and checked as a file's would be.
     pub fn config(&self) -> Result<Config> {
         let text = self.config_text()?;
-        let cfg = Config::parse(&text)?;
+        let cfg = Config::parse_literal(&text)?;
         let problems = cfg.validate();
         if !problems.is_empty() {
             bail!("the bridge's config is not valid: {}", problems.join("; "));

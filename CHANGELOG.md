@@ -9,6 +9,332 @@ MCP spec revision(s) it supports (see [docs/WIRE.md](./docs/WIRE.md)).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-28
+
+The release that is current with the 2026-07-28 revision of MCP around a call, not only in it.
+A call's progress reaches its client while it runs, and a client that gives up on a call has
+its server told. A client can listen for a list or a resource changing, and MCPdef listens to
+its servers for the same, on streams of their own. A 2025-11-25 server that asks its client for
+an elicitation, a sampling or its roots reaches a client that can answer: a 2025-11-25 client
+on stdio as the request itself, and a 2026-07-28 client as an interim result, whose retry
+answers the server. Each of those requests meets the gates, the scanner and the ledger a call
+does.
+
+Every result a 2026-07-28 client gets says what it is, and an `Mcp-Param-*` header MCPdef does
+not recognise goes on to the server, as the revision has an intermediary do. What 0.6.0 does
+not relay, a 2025-11-25 HTTP client's subscriptions and its server's requests, it leaves out by
+decision, with the reason, in [docs/WIRE.md](./docs/WIRE.md).
+
+The performance bar's headline row is met: over 30,000 calls, an allowed call with a token adds
+under 500 µs at p99 on both builds, in every long run measured. 0.5.0's code measures the same
+beside it, and on a noisier day a VM of the same type put 0.5.0 at the bar.
+[docs/PERFORMANCE.md](./docs/PERFORMANCE.md) says how much of that margin is the host's.
+
+A 0.5.0 config runs unchanged, nothing new is relayed until `[gateway] input_capabilities`
+names it, and 0.5.0 still verifies a ledger 0.6.0 writes. What to know before upgrading is
+below.
+
+### Upgrading
+- **`SIGTERM` and `SIGINT` stop MCPdef in order.** What is in flight has 5 s to finish and be
+  recorded, where a signal used to end MCPdef at once. A supervisor that waits less than that
+  before it kills the process cuts the grace short: Kubernetes waits 30 s and Docker 10 s by
+  default. A second signal ends it at once.
+- **A client that names `text/event-stream` in its `Accept` can get a stream.** A `tools/call`
+  whose upstream says something before its answer, its progress or a log message, is answered
+  as SSE, the answer last. A call that says nothing first, and every call from a client that
+  does not accept a stream, is answered with one JSON object, as before.
+- **A 2026-07-28 client that closes its stream cancels its call**, upstream too, and the ledger
+  records it with `rule = "cancelled"`. A call MCPdef stops waiting on, past
+  `upstream_timeout_ms`, is now cancelled upstream as well, and recorded as an
+  `upstream-timeout`, as before.
+- **The ledger has new things to say.** `rule = "cancelled"` for a call its client gave up on;
+  `rule = "input-required"` for a server's request relayed or refused, and for a retry whose
+  state does not fit; `subscriptions/listen` for each listen stream opened or refused. A reader
+  that matches on `rule` or `method` sees these. The record's format is unchanged, so 0.5.0
+  still verifies the ledger.
+- **A stdio client's requests past 128 are refused.** At most 64 run at once, as before, and 64
+  more wait; past those, a request is refused at once with `-32000`. Reading used to pause until
+  one finished.
+- **An upstream sees MCPdef's progress token, not the client's**, as it already saw MCPdef's
+  request id. A server that keys anything on the client's token sees another.
+- **A server that tells of changes is held a stream of its own** for as long as MCPdef is
+  connected to it: a 2025-11-25 Streamable HTTP server that offers `listChanged` on a list, or
+  `resources.subscribe`, a `GET` stream; a 2026-07-28 server, a `subscriptions/listen`. Over HTTP
+  that is one more connection, which a server that limits its connections counts.
+- **An SSE event past 16 MiB ends the stream it came on.**
+
+### Added
+
+- **`${VAR}` in the config, and `--config -`** (D-09), so a CI job or a pod needs no config file
+  per environment. `${NAME}` in any string value is read from the environment when the config
+  is; an unset variable is an error naming it and where, never an empty string; `$${` writes a
+  literal `${`; a value cannot change the config's structure. `--config -` reads the config from
+  standard input, once, and a reload applies that text again. Not expanded: a config held to a
+  signed bundle (any `${` is refused there, and `mcpdef bundle sign` refuses to sign one) and the
+  console's config validation, which reads nothing from the gateway's environment. Commands that
+  read standard input themselves (`run` without `--http`, the hook, `auth test --token -`) refuse
+  `--config -`. docs/CONFIG.md, "Variables from the environment".
+- **A `url` operator for policy arguments** (D-07). `{ path = "url", url = { hosts = […],
+  schemes = […], ports = […] } }` matches a value that parses as a URL (as a browser parses it)
+  whose host, scheme and port are listed: `example.com` exactly, `*.example.com` one more label,
+  `.example.com` the name and every name under it, an IP address only when listed; schemes
+  default to `http` and `https`. Look-alike hosts (`example.com.evil.test`,
+  `example.com@evil.test`), other spellings of the same host, `file:` and `javascript:` values,
+  and anything that does not parse are judged correctly, which a `glob` on the text cannot do.
+  A value with a backslash, a control character or whitespace inside it never matches either:
+  the tool behind the gateway may parse it differently (`https://example.com\@evil.test/` is a
+  request to `evil.test` for Python's `urllib` or curl). A malformed `url` operator fails
+  `mcpdef validate`. docs/CONFIG.md, "URL arguments".
+
+- **An `Mcp-Param-*` header MCPdef does not recognise is forwarded**, as the 2026-07-28
+  revision has an intermediary do. A 2026-07-28 client's `tools/call` header that no annotation
+  of the tool names goes on to a 2026-07-28 Streamable-HTTP upstream as it came, beside the ones
+  MCPdef makes from the body.
+  - A legacy upstream, or one over stdio or the SSE bridge, is sent none.
+  - A name the tool's annotations make when the call is sent is never forwarded.
+  - At most 32 are forwarded, and 8 KiB of names and values in all. A call past either is
+    refused with `431` and `-32600`, never sent with some left out.
+  - No other client header goes upstream, as before.
+- **A call's progress reaches its client while the call runs**, under the client's own token,
+  with the log messages a Streamable HTTP upstream writes in its answer to the call. See
+  [docs/WIRE.md](./docs/WIRE.md).
+  - Over stdio, each is written as it comes, before the call's result.
+  - Over HTTP, a client that accepts `text/event-stream` (it names it in its `Accept`, and not
+    with `q=0`) gets its answer as an SSE stream once the call says something before its answer.
+    A call that says nothing first, and every call from a client that cannot take a stream, is
+    answered with one JSON object, as before.
+  - The scanner reads their text when one is configured. A finding drops the message, in
+    redact mode too, or in warn mode is logged and lets it by. It never fails the call.
+  - Past a queue of 64 messages waiting for a client slow to read them, more are dropped: a
+    queue for each call on HTTP, one for all of a client's calls on stdio. A call's answer never
+    is.
+- **A call can be cancelled.** A 2026-07-28 client over HTTP gives up on a `tools/call` by
+  closing its response stream or connection; a stdio client, by `notifications/cancelled`
+  naming it, which is not answered. See [docs/WIRE.md](./docs/WIRE.md).
+  - The call stops. If it had gone up, its upstream is told in its own revision's way: a
+    2026-07-28 upstream over HTTP by the response stream closing, any other by
+    `notifications/cancelled` under the call's private id. A call given up on before it went
+    up is never sent, and its upstream is told nothing.
+  - A 2025-11-25 upstream over HTTP is told by a POST of its own: at most 16 on their way at
+    once, each given 10 seconds. Past those it is not told; a cancellation may be lost.
+  - The ledger records it as the gates decided it, with `rule = "cancelled"`.
+  - Over stdio, nothing more of a cancelled request is written. A 2025-11-25 client cannot
+    cancel its `initialize`. A `notifications/cancelled` that is not a JSON-RPC 2.0
+    notification, under another version or with an `id`, is ignored.
+  - A 2025-11-25 client over HTTP that leaves cancels nothing, as that revision has it: its call
+    runs to its end and is recorded as it ends.
+- **A 2026-07-28 client can ask to be told when a list changes**, with
+  `subscriptions/listen`, over HTTP and stdio. See [docs/WIRE.md](./docs/WIRE.md).
+  - The stream opens with `notifications/subscriptions/acknowledged`, naming what MCPdef
+    honours of the client's filter: the tools' list, and the prompts' and resources' when some
+    server's allowlist shows them, and the resources it can tell of changing, as below.
+  - It carries `notifications/tools/list_changed`, `notifications/prompts/list_changed` and
+    `notifications/resources/list_changed`, each tagged with the subscription and sent only on a
+    stream that asked: when an upstream says its list changed, on a reload, and when an upstream
+    goes down or starts again.
+  - A reload keeps a stream open. A stream whose client key the reload no longer issues is
+    ended. MCPdef ends each with its completion result when it stops, and over stdio when the
+    client's input ends. What changed before the end is told before it.
+  - Over stdio, one word of a change waits to be written for each stream at a time, and at most
+    64 lines of a client's streams wait together, so a client that stops reading costs no more
+    than those, however many streams it opens and cancels.
+  - `[gateway] max_subscriptions` caps the streams open at once, 256 by default. Past it, a
+    listen is refused with `-32000`. Each stream open is recorded, and each refusal.
+  - `server/discover` offers `listChanged` on each list it offers.
+- **MCPdef hears what an upstream says on a stream of its own.** A 2025-11-25 Streamable HTTP
+  server's standalone `GET` stream, and a 2026-07-28 server's `subscriptions/listen` stream over
+  HTTP or stdio, are kept open while the connection lasts, for a server that says it tells of a
+  change to a list. Word there that its tools changed lists them again, and word of its prompts
+  or resources reaches listen streams. See [docs/WIRE.md](./docs/WIRE.md).
+  - A stream that ends is opened again: at once if it was open at least 5 s, and otherwise
+    after a wait that doubles from 1 s to a minute, said on stderr. Each time one opens, the
+    tools are listed again: what came while none was open went unheard.
+  - A request the server sends on its `GET` stream is answered, and the POST of the answer is
+    given up after 5 s, so that it cannot hold up the stream. A `404` to a `ping`'s says the
+    session is gone, and the connection is down.
+  - A `405` to the `GET`, or a listen refused with `-32601`, is not asked for again.
+  - The stream holds no `max_inflight` place and has no timeout. It ends with its connection,
+    over stdio with `notifications/cancelled`. A stdio server that ends it with
+    `notifications/cancelled` has it opened again, and is told nothing back.
+- **A 2026-07-28 client can hear of a resource changing.** A `subscriptions/listen` that names
+  resources in `resourceSubscriptions` is acknowledged with each one MCPdef honours, as the
+  client named it, and is sent `notifications/resources/updated` when its server says it
+  changed. See [docs/WIRE.md](./docs/WIRE.md).
+  - A resource is honoured when its caller may read it, as a `resources/read` is judged
+    without its rate limit, on a server that says it tells of one changing
+    (`capabilities.resources.subscribe`). One the read rules refuse is left out, and recorded
+    under its server with at most 2048 bytes of its URI.
+  - MCPdef subscribes upstream once for each, however many streams hold it, and unsubscribes
+    once the last lets go. A server's new connection is asked for each again. A subscription
+    refused or not answered in time is asked for again; one left unanswered puts off the rest
+    of its round, so a server that answers nothing costs one timeout a round. Once a resource
+    is subscribed again, each stream that holds it is told it may have changed.
+  - A 2026-07-28 server is asked on a `subscriptions/listen` of MCPdef's own, naming each
+    resource held there. As that changes, a listen naming the new set opens, and the one
+    before it is let go of once the new one is acknowledged. A listen the server ends is
+    opened again, and a resource its acknowledgement leaves out is asked for again after a
+    wait. Once a listen honours them again, the streams that hold them are told they may have
+    changed. One that answers `-32601` is not asked again on that connection.
+  - A 2025-11-25 HTTP server says a resource changed on its `GET` stream, which is now kept
+    open for a server that offers `resources.subscribe`, whatever it says of its lists. Each
+    time it opens, each resource held there counts as changed.
+  - A change is told only while the caller may still read the resource there: a reload that
+    takes it from them stops it.
+  - A listen may name at most 256 resources; one that names more is refused, `-32602`.
+  - `server/discover` offers `resources.subscribe` while some server whose allowlist shows
+    resources tells of one changing.
+- **A 2025-11-25 server's requests reach a 2025-11-25 client on stdio.** Such a server asks its
+  client for an elicitation, a sampling or its roots with a request of its own. MCPdef relays it
+  to the client under an id of its own, and the client's answer goes back to the server under
+  the server's. See [docs/WIRE.md](./docs/WIRE.md).
+  - `[gateway] input_capabilities` names what such a server is told, at `initialize`, the
+    client may be asked for: `elicitation`, `sampling`, `roots`. Nothing by default, so a
+    deployment that sets nothing relays nothing, as before.
+  - A request goes to the client only once it said it is initialized, and only for what it
+    declared it can answer (`sampling.tools` for a sampling that offers the model tools). The
+    scanner reads it first, as it reads an interim result. At most 16 wait on the client at
+    once. The client's answer goes up unscanned, as a call's arguments do.
+  - A request a server sends as it opens, for its roots once told the client is initialized,
+    say, is answered as one after would be, so that the opening does not wait on it.
+  - Over Streamable HTTP, a request waits for the client off the stream it came on, which goes
+    on being read: the server's `notifications/cancelled` for it is heard, and gives it up.
+  - A reload changes `input_capabilities` and `input_timeout_ms` with the scanner, as one step.
+  - `[gateway] input_timeout_ms`, ten minutes by default, bounds the client's answer. Past it
+    the server is answered `-32603`, and the client sent `notifications/cancelled`. The
+    server's calls do not count the wait against `upstream_timeout_ms`. A request the server
+    cancels is cancelled with the client, and one that waits as the client goes away, its input
+    ended or its output closed, is answered `-32603`.
+  - Each is recorded under `rule = "input-required"`: allowed when relayed, denied when
+    refused, under the scanner's rule for one it blocks.
+  - A 2025-11-25 client over HTTP is not relayed to.
+- **A 2025-11-25 server's requests reach a 2026-07-28 client, in an interim result** (the MRTR
+  bridge). During such a client's `tools/call` that declares something `input_capabilities`
+  names, a request the server sends for that call answers the client with an
+  `InputRequiredResult`: the request under `mcpdef-<n>`, and a `requestState` MCPdef made. The
+  client's retry answers the server and waits on the same call, for its next request or its
+  answer. See [docs/WIRE.md](./docs/WIRE.md).
+  - A request is the call's when it comes on the call's own stream (Streamable HTTP). Over
+    stdio or the SSE bridge, only while the call is the one in flight and no call given up on
+    may still be running there; otherwise it is no call's, and is refused as before.
+  - It meets the gates a relayed request does, against what the call declared, under the
+    call's caller. The retry meets every gate a call does.
+  - The state is signed with a key made at start, good once, for the caller, tool and
+    arguments it was given for, until `input_timeout_ms`. A retry it does not fit is refused
+    `-32602`, and recorded under `input-required`; the call waits on. Past the deadline, the
+    server is answered `-32603` and the call runs on unheard. A restart voids every state, and
+    a retry must reach the replica that gave it.
+  - A parked call holds one of the 16 places waiting on a client.
+  - `resources/read` and `prompts/get` are not bridged.
+- **`mcpdef-bench run --long`, the bar's long run.** It times 30,000 calls from one client,
+  where a full run times 3,000, so its p99 sits at the edge of its slowest 300 calls rather
+  than 30. Between runs of one binary, a full run's p99 moved by more than a change to the
+  build did.
+  - It times the allowed call with and without a token, unless `--scenarios` names others.
+  - It is compared only with other long runs. `make bench LONG=1` runs one.
+  - Over 30,000 calls, an allowed call with a token adds under 500 µs at p99 on both builds:
+    the bar's first row, met in each of 0.6.0's long runs, at most +363 µs. The code did not
+    move it: 0.5.0's gateway, alternated with 0.6.0's, measures the same. The host did, and
+    on the day 0.5.0 was released, a VM of the same type put 0.5.0's glibc build at the bar
+    or over it.
+  - So a change to a call's path is measured beside the code before it, alternating, in one
+    session, not against another day's reports. 0.6.0's long runs are committed with 0.5.0's
+    beside them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#long-runs) gives both.
+
+### Changed
+
+- **Behaviour change: `${` in a config string is now read as a variable** (D-09). Until now it
+  was literal. A config that meant it literally (a `sh -c "… ${TOKEN}"` command the server's
+  shell expands, a regex, a template) now fails to load, naming the variable, if the gateway's
+  environment does not set it, or, if it does, has the gateway's value put in its place. For a
+  command that last case puts the value on the server's command line, where `ps` shows it.
+  Write `$${` where a literal `${` is meant; the error says so. A config held to a signed bundle
+  that writes `${` in a value is refused under `--bundle-trust`: sign it again with `$${`
+  removed, or the value written out.
+
+- **`upstream_timeout_ms` is five minutes when unset**, where unset meant no bound: a call,
+  an upstream's opening or a restart that takes longer is failed as an audited
+  `upstream-timeout`, so a run nobody watches cannot hang on one wedged upstream. **A tool
+  that runs longer needs `upstream_timeout_ms` raised, or `0`**, which keeps the old
+  behaviour; progress notifications do not extend it. A re-list and MCPdef's own
+  `resources/subscribe` wait 30 s at most, or `upstream_timeout_ms` where it is shorter (a
+  longer setting no longer stretches them). `mcpdef doctor --wait` and the console's server
+  test keep their own shorter waits unless the config sets one.
+- **The README says what MCPdef does with credentials**: a client's token is never passed
+  through, and a server holds only the credentials its own config gives it. It said servers
+  never hold long-lived credentials, which a stdio server given a key in `[server.env]` does.
+- **A 2025-11-25 server's request MCPdef refuses is recorded**, as a deny under
+  `rule = "input-required"`, where only a line on stderr said so. Its `-32601` now says why:
+  ``MCPdef does not relay `<method>` to its client: <why>``. One no client can be asked for
+  says `it came for no call whose 2026-07-28 client can be asked, and no 2025-11-25 client is
+  served on stdio`.
+- **An SSE event past 16 MiB ends the stream it came on**, on any Streamable HTTP answer, the
+  SSE bridge's stream, and an upstream's own stream. Before, an event that never ended was held
+  whole, however long it ran.
+- **`SIGTERM` and `SIGINT` stop MCPdef in order**, where they used to end it at once. Each
+  listen stream is ended with its completion result, and the listener takes no new connection.
+  What is in flight has 5 s to finish and be recorded. A second signal ends it at once. Over
+  stdio, MCPdef exits though its client keeps its input open, or reads none of its output: stdin
+  is read on a thread of its own, which nothing waits for, and a write that cannot finish is
+  given a second past the grace, then left.
+- **A stdio request past those waiting is refused, and reading never pauses.** At most 64
+  requests run at once, as before, and 64 more wait for their turn; past those, a request is
+  refused at once with JSON-RPC error `-32000`. Reading used to pause until one finished, and
+  a client whose 64 requests were all waiting on their upstreams could not cancel any of them.
+- **A call MCPdef stops waiting on is cancelled upstream.** Past `upstream_timeout_ms`, an
+  upstream over stdio, the SSE bridge or 2025-11-25 Streamable HTTP is sent
+  `notifications/cancelled` under the call's private id, as both revisions have a sender that
+  stops waiting do; a 2026-07-28 upstream sees the call's stream close. The call is still
+  recorded as an `upstream-timeout`. An upstream used to go on working on a call no one waited
+  for.
+- **Progress an upstream writes after its answer, in the same stream, is not handed on.** It
+  belongs to a request already answered.
+- **A request's `progressToken` goes upstream under a private token**, as its id already did.
+  Two clients that both ask for progress under token `1` no longer share one token upstream.
+  - The upstream's progress for a call is matched to that call by its token, and goes back
+    under the token the client gave.
+  - A streamed answer from a Streamable HTTP upstream is handed on as it is read, so a call's
+    progress arrives while the call runs.
+  - Progress that names no waiting call is dropped: a late frame for a call that is over, or
+    one for no call at all. It used to go to the gateway's own listeners, where nothing read
+    it. A chatty upstream could make the subscriber that lists the tools again fall behind.
+  - A `progressToken` that is neither a string nor an integer asks for nothing, and goes up as
+    it came.
+
+### Fixed
+
+- **A char or a CRLF split across two chunks of an SSE stream reads as itself.** Each chunk
+  was read as UTF-8 on its own, so a multi-byte char that a read split in two came through as
+  two replacement chars, in a streamed answer, the SSE bridge's stream, or an upstream's own
+  stream. A CR at the end of one chunk and its LF at the start of the next ended two lines,
+  which could end an event early. An event is now held as bytes and read once it has ended.
+- **Every result a 2026-07-28 client gets carries `resultType`**, as the revision requires of
+  each. Until now, these went out without one:
+  - a `tools/call` result relayed from a 2025-11-25 server;
+  - a `ping`;
+  - a tool error MCPdef wrote itself: a denial, a blocked result, a timeout.
+
+  Each now says `"complete"`. A result that names its type, an interim `input_required` among
+  them, keeps it. A legacy client's results are unchanged.
+- **`mcpdef-bench run` fails when a call did not come back as expected,** or a scenario made
+  fewer calls than it was asked to. It still writes its report, then exits 1. Until now it
+  exited 0, and its percentiles left those calls out, so a gateway that broke halfway through
+  a run could read as fast. The bench gate says so when either side's run fails.
+- **`mcpdef-bench compare` says when two runs share no metric.** Two runs alike in machine and
+  parameters, but of different scenarios, compared no number. The comparison still counted as
+  judged, so `--require-comparable` passed. It now says "the baseline and this run share no
+  metric", and `--require-comparable` fails. `--max` limits are checked as before.
+
+### Spec support
+- Built against MCP spec **2025-11-25**, still the default on both sides, and
+  serves and speaks **2026-07-28** beside it, now around a call as well as in
+  it: `resultType` on every result, a `Mcp-Param-*` header no annotation names
+  forwarded, SSE answers with a call's progress, cancellation,
+  `subscriptions/listen` downstream and towards a server, and a 2025-11-25
+  server's requests relayed to its client, a 2026-07-28 one as an interim
+  result. Left out by decision: a 2025-11-25 HTTP client's
+  `resources/subscribe` and its server's requests, which need a session the
+  listener does not keep. See `docs/WIRE.md`.
+
 ## [0.5.0] - 2026-11-18
 
 The release that meets an agent where it already runs, and holds a node to the
@@ -2521,7 +2847,9 @@ behaviour, config schema, and audit format are unchanged.
 - Single declarative `mcpdef.toml` config; `mcpdef run` / `mcpdef validate` /
   `mcpdef version`.
 
-[Unreleased]: https://github.com/lucheeseng827/mcpdef/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/mcpdef/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.4.0-alpha.1...v0.4.0
 [0.4.0-alpha.1]: https://github.com/lucheeseng827/mcpdef/compare/v0.2.1...v0.4.0-alpha.1
 [0.2.2]: https://github.com/lucheeseng827/mcpdef/compare/v0.2.1...v0.2.2

@@ -147,6 +147,60 @@ about:
 Two prefixed names can still meet: `gh` with `x__y` and `gh__x` with `y` both
 give `gh__x__y`. That is a collision like any other.
 
+## Variables from the environment, and a config on standard input
+
+What differs between runs (an upstream URL, a listen address, a path) can come
+from the environment, so a CI job or a pod needs no file per environment:
+
+```toml
+[gateway]
+listen = "0.0.0.0:${MCPDEF_PORT}"
+
+[[server]]
+id        = "tickets"
+transport = "streamable-http"
+url       = "${TICKETS_URL}"
+```
+
+- `${NAME}` is replaced in **string values only**, anywhere in the config:
+  tables, arrays, inline tables. Keys are never expanded, and a number or a
+  boolean is not a string, so `port = "${PORT}"` is refused where a number is
+  wanted, as any string would be.
+- **A variable that is not set is an error** that names it and where it is read
+  (``server.0.url: reads `${TICKETS_URL}`, and TICKETS_URL is not set (for a
+  literal `${`, write `$${`)``), never an empty string. Set it to `""` when
+  empty is meant.
+- **Until D-09, `${` in a string was literal.** A config written for an older
+  MCPdef that means it literally (a `sh -c` command that its own shell expands,
+  a regex) must write `$${` now, or the gateway reads the variable itself.
+- `$${` writes a literal `${`. A `$` not followed by `{` is itself. A name is
+  letters, digits and `_`, not starting with a digit.
+- A value cannot change the config's shape: it is written back as a TOML string,
+  escaped, so quotes, newlines or `]` in a variable stay inside the value.
+- It is read when the config is: at the start, and again at each reload.
+- **Secrets** still go in a secret field (`{ env = "NAME" }`, below), which is
+  read when it is used and never kept in the parsed config as text. `${…}` is for
+  configuration, not credentials.
+- **Not expanded:** a config held to a signed bundle (`--bundle-trust`), where
+  any `${` (the `$${` escape included) is an error, since what runs must be
+  exactly what was signed; and `mcpdef bundle sign` refuses such a config. The
+  console's `POST /api/v1/config/validate` checks posted text as written,
+  reading nothing from the gateway's environment.
+
+`--config -` reads the config from standard input:
+
+```sh
+envsubst < template.toml | mcpdef run --http --config -     # or any generator
+mcpdef validate --config - < mcpdef.toml
+```
+
+It is read once. A reload (`SIGHUP`, `watch_config`) applies that same text
+again, so it still picks up the files the config names (certificates, wasm
+modules). Commands that read standard input themselves refuse it: `mcpdef run`
+without `--http` (stdio serving), the hook, and `mcpdef auth test --token -`.
+`--bundle-trust` refuses it too (there is no bundle beside standard input), and
+the console's config view says the gateway was not started from a file.
+
 ## Secrets
 
 A setting that takes a secret takes it in one of four forms: `client_key`,
@@ -326,9 +380,12 @@ Struct: `GatewayConfig` (`config.rs`).
 | `pins` | path | unset (pinning off) | Tool-def pin store (TOML). When set, MCPdef pins each upstream tool's definition (trust-on-first-use) and grades a definition that later drifts: one within `pin_accept` is pinned again and recorded, and any other is held, hidden, and denied + audited as a `rug-pull` until approved. Managed with `mcpdef pin` / `mcpdef diff-tools`. See [OPERATIONS.md § When a tool drifts from its pin](./OPERATIONS.md#when-a-tool-drifts-from-its-pin). |
 | `pin_accept` | `info` \| `risky` | `info` | The worst grade of drift a pin takes without an approval. `info`: a change that means nothing, such as an array whose order means nothing reordered, whitespace in a text, or a number written another way. `risky`: that, and a definition that takes less: a property required now, or gone from an object that takes no other; an enum value gone; a type, a bound or a pattern narrowed. A tool so changed is pinned again, and the ledger records how (`rule = "drift-accepted"`). There is no `breaking`: a reworded description, a tool that takes or returns more, or a changed annotation is always held. With no `pins`, it has no effect. A reload applies it. |
 | `profile` | string | unset | The active gateway profile — a `[profile.<name>]` layered over **every** server, scoping the whole tool surface an agent sees. Overridable at launch with `--profile`. |
-| `upstream_timeout_ms` | int (ms) | unset / `0` = no timeout | Per-call upstream bound, covering the whole call: waiting for a slot under the server's `max_inflight`, sending the request (a Streamable-HTTP POST, a wasm module's run) and waiting for the reply. A wedged upstream is failed as an audited `upstream-timeout` instead of hanging the gateway; a reply that arrives later is dropped. Also bounds each upstream's opening, at startup and on every restart: one that does not open in time starts down and is retried. Unset, an opening waits as long as it takes. And it bounds the `tools/list` MCPdef sends when an upstream says its tools changed; unset, that waits 30 s at most. A `spec = "auto"` upstream gets the era probe's 5s **on top of** this for its opening, since the probe measures something else — see [WIRE.md](./WIRE.md). |
+| `upstream_timeout_ms` | int (ms) | `300000` (five minutes); `0` = no timeout | Per-call upstream bound, covering the whole call: waiting for a slot under the server's `max_inflight`, sending the request (a Streamable-HTTP POST, a wasm module's run) and waiting for the reply. A wedged upstream is failed as an audited `upstream-timeout` instead of hanging the gateway; a reply that arrives later is dropped. Also bounds each upstream's opening, at startup and on every restart: one that does not open in time starts down and is retried. With `0`, an opening waits as long as it takes. The `tools/list` MCPdef sends when an upstream says its tools changed, and the `resources/subscribe` it sends of its own, wait 30 s at most, or this where it is shorter. A tool that runs longer than five minutes needs this raised, or `0`: progress notifications do not extend it. A `spec = "auto"` upstream gets the era probe's 5s **on top of** this for its opening, since the probe measures something else — see [WIRE.md](./WIRE.md). |
 | `allowed_origins` | array of strings | `[]` | Extra `Origin` values accepted on the HTTP listener beyond loopback (`localhost`/`127.0.0.1`/`::1`, any port, always allowed; requests with no Origin always pass). Anything else → `403` (DNS-rebinding defense). |
-| `max_inflight` | int | unset = unlimited | Max concurrent in-flight HTTP requests; excess is shed with `503` + `Retry-After: 1` (fail-fast load-shedding). A request keeps its slot until its call ends, even if its client disconnects first. Over stdio, at most 64 requests run at once, and reading pauses beyond that instead of shedding. |
+| `max_subscriptions` | int ≥ 1 | `256` | The most `subscriptions/listen` streams open at once, every client's together, over HTTP and stdio. Past it, a new one is refused with JSON-RPC error `-32000`. A stream holds no place under `max_inflight`. A reload's value applies to the streams opened after it; one already open stays. |
+| `input_capabilities` | array of `"elicitation"`, `"sampling"`, `"roots"` | `[]` | What a 2025-11-25 server is told, at `initialize`, that MCPdef's client may be asked for, each as `{}`: an elicitation is a form, a sampling uses no tools, the roots are not said to change. Such a server asks with a request of its own, which MCPdef relays to a 2025-11-25 client on stdio that said it is initialized and declared it can answer it. During a 2026-07-28 client's `tools/call` that declares one named here, it goes to that client in an `InputRequiredResult` instead, and its retry answers the server ([WIRE.md](./WIRE.md)). A request for one not named here is refused `-32601`, as is every one by default, and recorded under `input-required`. A 2026-07-28 server is told on each request what the client itself declared, and is not bound by this. A reload's value judges each request once what the reload opens has opened, together with the reload's `[gateway.inspect]`, and is what a server it opens is told: one open already was told what was named as it opened. |
+| `input_timeout_ms` | int (ms) ≥ 1 | `600000` | How long a request relayed to the client may wait for its answer, since a person may be answering it. Past it, the server is answered `-32603` and the client is sent `notifications/cancelled`. It is also how long a 2026-07-28 client's call, parked on an `InputRequiredResult`, waits for its retry: past it, the server is answered `-32603`, and the state is refused. The server's calls do not count the wait against `upstream_timeout_ms`. A reload's value applies to the requests relayed, and the calls parked, after it. |
+| `max_inflight` | int | unset = unlimited | Max concurrent in-flight HTTP requests; excess is shed with `503` + `Retry-After: 1` (fail-fast load-shedding). A request keeps its slot until its call ends, even if its client disconnects first. Over stdio, at most 64 requests run at once and 64 more wait for their turn; past those, a request is refused with JSON-RPC error `-32000`, and reading goes on, so a client can always cancel a request. |
 | `wire` | `legacy` \| `dual` \| `modern` | `legacy` | Which MCP revisions the HTTP listener serves. `legacy` = 2025-11-25 only (an `initialize` handshake); `modern` = the stateless 2026-07-28 only; `dual` = both on the one endpoint, chosen per request. Defaults to `legacy` so an upgrade never changes what a deployment accepts. See [WIRE.md](./WIRE.md). |
 | `watch_config` | bool | `false` | Every 30 s, check whether the config, or a file it names (a `[gateway.auth] jwks` file, a wasm module, a file a TLS table names), changed, and reload if so. The check compares content, so it also sees a Kubernetes ConfigMap update, which swaps a symlink instead of writing the file. `SIGHUP` reloads with or without it. See [OPERATIONS.md § Reloading the config](./OPERATIONS.md#reloading-the-config). |
 | `strict` | bool | `false` | Make every warning an error: a secret written in the config, a secret file others can read, a certificate not checked, credentials sent in the clear, a listener open to other machines with neither TLS nor auth. `mcpdef validate` fails on such a config, the gateway does not start with it, and a reload to it is refused. And an upstream that does not open at startup fails the start, instead of starting down and being retried. See [Strict mode](#strict-mode). |
@@ -1224,6 +1281,7 @@ Each `args` predicate is a table with a dotted `path` into the arguments (e.g.
 | `glob` | string | the value at `path` matches the glob. |
 | `contains` | string | the value at `path` contains the substring. |
 | `exists` | `true` | the path is present and not null. `exists = false` names no operator, so on its own it fails `mcpdef validate`. |
+| `url` | `{ hosts, schemes?, ports? }` | the value at `path` is a string that **parses as a URL** whose host is one of `hosts`, whose scheme is one of `schemes` (unset: `http` and `https`), and whose port is one of `ports` (unset: any). See [URL arguments](#url-arguments). |
 
 A predicate with no operator, or with more than one, fails `mcpdef validate`
 rather than silently matching nothing.
@@ -1248,6 +1306,60 @@ effect  = "deny"
 prompts = ["release_*"]
 args    = [ { path = "env", equals = "prod" } ]
 ```
+
+### URL arguments
+
+A tool that takes a URL (a browser's navigate, a fetch server's `url`) is held
+to sites with `url`, not `glob`. A glob compares text: `https://example.com/*`
+works only because of the `/` after the host, and other spellings of the same
+host (`HTTPS://Example.COM`, a trailing dot, a port, punycode) slip past an
+allow or a deny written that way. `url` parses the value as a browser does and
+matches what was parsed:
+
+| `hosts` entry | Matches |
+|---|---|
+| `example.com` | that name exactly, however the URL spells it (case, a trailing dot, punycode) |
+| `*.example.com` | exactly one more label: `a.example.com`, not `example.com` or `a.b.example.com` |
+| `.example.com` | the name and every name under it |
+| `203.0.113.7`, `[2001:db8::1]` | that address only; a name pattern never matches an address |
+
+A value that is not a string, does not parse, or has no host never matches:
+`example.com` alone, `file:///…`, `javascript:…`. Neither does
+`https://example.com.evil.test/` or `https://example.com@evil.test/`: their
+host is `evil.test`'s. An entry with a scheme, a path, a user or a port, a `*`
+anywhere but a leading `*.`, an empty list, or a misspelt key inside `url`
+fails `mcpdef validate`.
+
+Hold a tool to a list by allowing the list first, then denying the tool; a
+value that does not match falls through to the deny:
+
+```toml
+[[policy]]
+name   = "fetch-allowed-sites"
+effect = "allow"
+tools  = ["fetch"]
+args   = [ { path = "url", url = { hosts = ["example.com", ".docs.example.com"], schemes = ["https"] } } ]
+
+[[policy]]
+name   = "fetch-off-list"
+effect = "deny"
+tools  = ["fetch"]
+```
+
+**A value that parsers read differently never matches either.** The tool behind
+the gateway is rarely a browser, and other parsers disagree with the URL rules
+on some spellings: Python's `urllib` or curl reads
+`https://example.com\@evil.test/` as a request to `evil.test`. So a value with a
+backslash, a control character or whitespace inside it is never matched, and an
+allow is not granted on a reading the tool may not share.
+
+Host names are normalised (lower case, punycode) for the schemes the URL rules
+know: `http`, `https`, `ws`, `wss`, `ftp`. Under another scheme listed in
+`schemes`, a host is compared as it is written.
+
+`url` judges the URL the tool call names. Where the tool goes afterwards (a
+redirect, a link a browser clicks) it cannot see: hold that at the network, with
+an egress proxy.
 
 ### Transform rules
 

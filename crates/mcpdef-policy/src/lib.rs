@@ -26,11 +26,13 @@ mod result;
 mod rules;
 mod transform;
 pub mod uri;
+mod urlmatch;
 use glob::UriGlob;
 pub use result::{redact_result, Detected, Detector, ResultEdit, Unredacted};
 pub use rules::{ArgMatch, ArgOp, Effect, PolicyContext, PolicyRules, Rule, Target};
 pub use transform::{ArgEdit, EditOp, OnError, Transform, Transformed};
 use uri::Uri;
+pub use urlmatch::UrlMatch;
 
 /// The allow/deny rules for one server — also the shape of a reusable **named
 /// profile** (see `mcpdef.toml` `[profile.<name>]`), which is just a `ServerPolicy`

@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "generated_at_unix": 1795049367,
+  "mcpdef_version": "mcpdef 0.5.0  ·  MCP gateway & governance plane",
+  "commit": "872ff093ea7770017f1ec9b4279af3b629c5b14b",
+  "note": "4-vCPU cloud VM (Intel Xeon @ 2.10GHz), 15.7 GiB; MCPdef 0.5.0's gateway, glibc build, Rust 1.99.0; long run 3 of 3, alternating builds and versions",
+  "machine": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpus": 4,
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "mem_total_kb": 16473760
+  },
+  "params": {
+    "quick": false,
+    "long": true,
+    "warmup": 300,
+    "requests": 30000,
+    "concurrency": [
+      1
+    ],
+    "slow_ms": 5000,
+    "neighbour_upstreams": 20,
+    "neighbour_concurrency": 8,
+    "neighbour_alone_ms": 5000,
+    "neighbour_beside_ms": 15000,
+    "idle_upstreams": 10,
+    "idle_load_requests": 1000
+  },
+  "scenarios": {
+    "allowed": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 18,
+          "p50_us": 69,
+          "p90_us": 83,
+          "p99_us": 129,
+          "max_us": 615,
+          "mean_us": 70,
+          "rps": 13986.547998285041
+        },
+        "gateway": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 107,
+          "p50_us": 156,
+          "p90_us": 185,
+          "p99_us": 271,
+          "max_us": 3425,
+          "mean_us": 159,
+          "rps": 6248.086001686466
+        },
+        "added_p50_us": 87,
+        "added_p99_us": 142,
+        "ratio_p50": 2.260869565217391,
+        "ratio_p99": 2.10077519379845
+      }
+    ],
+    "allowed_bearer": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 18,
+          "p50_us": 69,
+          "p90_us": 86,
+          "p99_us": 135,
+          "max_us": 2187,
+          "mean_us": 71,
+          "rps": 13783.67428702031
+        },
+        "gateway": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 139,
+          "p50_us": 180,
+          "p90_us": 222,
+          "p99_us": 322,
+          "max_us": 4303,
+          "mean_us": 187,
+          "rps": 5314.5568914036
+        },
+        "added_p50_us": 111,
+        "added_p99_us": 187,
+        "ratio_p50": 2.608695652173913,
+        "ratio_p99": 2.3851851851851853
+      }
+    ]
+  }
+}

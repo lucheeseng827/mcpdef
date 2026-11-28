@@ -31,18 +31,19 @@
 use crate::cert::{TlsWatch, Verification};
 use crate::egress::{self, EgressPolicy};
 use crate::tls::{MinVersion, TlsProfile};
-use crate::{answer_request, Exchange, Transport, TransportError};
+use crate::{answer_request, Exchange, Listened, Transport, TransportError};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use mcpdef_core::wire::{self, is_modern_error, mirrored_headers, ParamHeader};
-use mcpdef_core::{method, Message};
+use mcpdef_core::{method, Id, Message};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 type Inbound = Result<Message, TransportError>;
 
@@ -79,6 +80,20 @@ impl ParamHeaders {
     /// tool that has any, by its name upstream.
     pub fn set(&self, by_tool: Arc<HashMap<String, Vec<ParamHeader>>>) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = by_tool;
+    }
+
+    /// The names, lower-cased, of the `Mcp-Param-{Name}` headers the
+    /// annotations of `msg`'s tool make, whether its arguments carry a value
+    /// for each or not.
+    fn names(&self, msg: &Message) -> Vec<String> {
+        let Some(tool) = msg.tool_name() else {
+            return Vec::new();
+        };
+        let by_tool = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
+        by_tool
+            .get(tool)
+            .map(|annotations| annotations.iter().map(ParamHeader::header_name).collect())
+            .unwrap_or_default()
     }
 
     /// The `Mcp-Param-{Name}` headers `msg` goes out with: none unless it is
@@ -162,6 +177,79 @@ struct Streamable {
     watch: TlsWatch,
     /// The [`HttpClient`]'s: what each `tools/call` mirrors into headers.
     params: ParamHeaders,
+    /// The [`HttpClient`]'s: what answers a request the server sends its
+    /// client, and those being answered.
+    asker: Arc<Asker>,
+    /// Itself, for what answers a request off the stream it came on to post
+    /// the answer with, once it comes, unless the endpoint is gone by then.
+    me: Weak<Streamable>,
+}
+
+/// What answers the requests a Streamable HTTP server sends its client, and
+/// the ones it is answering, each by the server's id: one the server cancels
+/// is given up on, and every one once the connection is gone. An
+/// [`HttpClient`] and the endpoint it settles on share it, so that what
+/// answers them is in place while the connection opens
+/// ([`Transport::ask_with`]), and replaced, by its handle's, once it serves
+/// ([`Exchange::ask_with`]).
+#[derive(Default)]
+struct Asker {
+    asks: RwLock<Option<crate::Asks>>,
+    asking: Mutex<HashMap<Id, AbortHandle>>,
+}
+
+impl Asker {
+    /// What answers them, if anything does yet.
+    fn asks(&self) -> Option<crate::Asks> {
+        self.asks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Answer them with `asks` from now on.
+    fn set(&self, asks: crate::Asks) {
+        *self.asks.write().unwrap_or_else(PoisonError::into_inner) = Some(asks);
+    }
+
+    /// Whether `notice` is the server's `notifications/cancelled` for a
+    /// request being answered, which is then given up on: its answer is
+    /// dropped, and nothing goes back.
+    fn cancels(&self, notice: &Message) -> bool {
+        if notice.method() != Some(method::CANCELLED) {
+            return false;
+        }
+        let named = notice
+            .params
+            .as_ref()
+            .and_then(|params| params.get("requestId"))
+            .and_then(|id| serde_json::from_value::<Id>(id.clone()).ok());
+        let given_up = named.and_then(|id| {
+            self.asking
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id)
+        });
+        match given_up {
+            Some(asking) => {
+                asking.abort();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for Asker {
+    fn drop(&mut self) {
+        let asking = self
+            .asking
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (_, asking) in asking.drain() {
+            asking.abort();
+        }
+    }
 }
 
 /// An MCP upstream reached over HTTP — Streamable HTTP or the legacy HTTP+SSE
@@ -196,6 +284,9 @@ pub struct HttpClient {
     /// What each `tools/call` mirrors into headers, as its tools' definitions
     /// say: shared with the endpoint once one is settled on.
     params: ParamHeaders,
+    /// What answers a request the server sends its client, from its opening
+    /// on: shared with the endpoint once one is settled on.
+    asker: Arc<Asker>,
 }
 
 struct ModernPost {
@@ -600,6 +691,7 @@ impl HttpClient {
             auth: None,
             watch: TlsWatch::new(Verification::Ca),
             params: ParamHeaders::default(),
+            asker: Arc::default(),
         })
     }
 
@@ -716,7 +808,7 @@ impl HttpClient {
         session_id: Option<String>,
         protocol_version: Option<String>,
     ) -> State {
-        State::Modern(Arc::new(Streamable {
+        State::Modern(Arc::new_cyclic(|me| Streamable {
             client: self.client.clone(),
             endpoint,
             session_id: Mutex::new(session_id),
@@ -724,6 +816,8 @@ impl HttpClient {
             auth: self.auth.clone(),
             watch: self.watch.clone(),
             params: self.params.clone(),
+            asker: Arc::clone(&self.asker),
+            me: me.clone(),
         }))
     }
 }
@@ -748,6 +842,9 @@ impl Transport for HttpClient {
                         &msg,
                         &self.watch,
                         &self.params,
+                        &HeaderMap::new(),
+                        None,
+                        None,
                     )
                     .await?;
                     if probe.status.is_success() {
@@ -845,6 +942,10 @@ impl Transport for HttpClient {
 
     /// The Streamable-HTTP endpoint, once negotiated. The legacy bridge answers
     /// every request on one shared stream, so it has no concurrent side.
+    fn ask_with(&mut self, asks: crate::Asks) {
+        self.asker.set(asks);
+    }
+
     fn concurrent(&self) -> Option<Arc<dyn Exchange>> {
         match &self.state {
             State::Modern(streamable) => Some(Arc::clone(streamable) as Arc<dyn Exchange>),
@@ -874,6 +975,29 @@ impl Streamable {
     /// POST one request or notification and judge the answer: the messages
     /// that came back, or why there are none.
     async fn post(&self, msg: &Message) -> Result<Vec<Message>, TransportError> {
+        self.post_forwarding(msg, &HeaderMap::new()).await
+    }
+
+    /// [`post`](Self::post), with `forward`, the client's `Mcp-Param-*`
+    /// headers to carry on ([`Exchange::exchange_forwarding`]).
+    async fn post_forwarding(
+        &self,
+        msg: &Message,
+        forward: &HeaderMap,
+    ) -> Result<Vec<Message>, TransportError> {
+        self.post_along(msg, forward, None, None).await
+    }
+
+    /// [`post_forwarding`](Self::post_forwarding), handing each notification
+    /// in a streamed answer to `along` as it is read, if there is one, instead
+    /// of returning it with the rest ([`Exchange::exchange_along`]).
+    async fn post_along(
+        &self,
+        msg: &Message,
+        forward: &HeaderMap,
+        along: Option<&(dyn Fn(Message) + Send + Sync)>,
+        asks: Option<&crate::Asks>,
+    ) -> Result<Vec<Message>, TransportError> {
         let session = self
             .session_id
             .lock()
@@ -893,6 +1017,12 @@ impl Streamable {
             msg,
             &self.watch,
             &self.params,
+            forward,
+            along,
+            Some(Answerer {
+                endpoint: self,
+                asks,
+            }),
         )
         .await?;
         // A later `initialize` starts over, so what it settles replaces what
@@ -921,8 +1051,16 @@ impl Streamable {
             // request, and the client asked for it. Replacing it with a transport
             // failure loses it: the gateway can only report "gateway error" and
             // the reason the upstream stated never reaches whoever can act on it.
+            //
+            // It goes back without the notifications beside it, a log message
+            // or a change: none of an error status's body is handed on, here
+            // or as it is read.
             if post.messages.iter().any(Message::is_response) {
-                return Ok(post.messages);
+                return Ok(post
+                    .messages
+                    .into_iter()
+                    .filter(|message| !message.is_notification())
+                    .collect());
             }
             return Err(TransportError::Http(format!(
                 "Streamable HTTP POST to {} returned {}",
@@ -935,7 +1073,19 @@ impl Streamable {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(id);
         }
-        Ok(post.messages)
+        Ok(match along {
+            // A notification in an answer that was not streamed goes the same
+            // way. A streamed one was handed on as it was read, and is not here.
+            Some(along) => {
+                let (notes, rest): (Vec<_>, Vec<_>) = post
+                    .messages
+                    .into_iter()
+                    .partition(Message::is_notification);
+                notes.into_iter().for_each(along);
+                rest
+            }
+            None => post.messages,
+        })
     }
 }
 
@@ -943,6 +1093,280 @@ impl Streamable {
 impl Exchange for Streamable {
     async fn exchange(&self, request: &Message) -> Result<Vec<Message>, TransportError> {
         self.post(request).await
+    }
+
+    async fn exchange_forwarding(
+        &self,
+        request: &Message,
+        params: &HeaderMap,
+    ) -> Result<Vec<Message>, TransportError> {
+        self.post_forwarding(request, params).await
+    }
+
+    async fn exchange_along(
+        &self,
+        request: &Message,
+        params: &HeaderMap,
+        along: &(dyn Fn(Message) + Send + Sync),
+    ) -> Result<Vec<Message>, TransportError> {
+        self.post_along(request, params, Some(along), None).await
+    }
+
+    async fn exchange_asking(
+        &self,
+        request: &Message,
+        params: &HeaderMap,
+        along: &(dyn Fn(Message) + Send + Sync),
+        asks: Option<&crate::Asks>,
+    ) -> Result<Vec<Message>, TransportError> {
+        self.post_along(request, params, Some(along), asks).await
+    }
+
+    async fn listen(
+        &self,
+        along: &(dyn Fn(Message) + Send + Sync),
+        opened: &(dyn Fn() + Send + Sync),
+    ) -> Result<Listened, TransportError> {
+        self.get_stream(along, opened).await
+    }
+
+    fn ask_with(&self, asks: crate::Asks) {
+        self.asker.set(asks);
+    }
+}
+
+/// How long the POST of an answer to a request the server sent may take
+/// ([`Streamable::post_answer`]), on a call's stream or the standalone `GET`.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+/// Who answers a request a server sends on a POST's answer stream: the
+/// endpoint, with what answers them for the call the POST carries, if it has
+/// one of its own, and otherwise for the connection.
+#[derive(Clone, Copy)]
+struct Answerer<'a> {
+    endpoint: &'a Streamable,
+    asks: Option<&'a crate::Asks>,
+}
+
+impl Streamable {
+    /// Answer `request`, which the server sent its client on one of its
+    /// streams under `session`, with what answers them, off that stream: the
+    /// stream goes on being read meanwhile, so that the server can cancel it
+    /// ([`Asker::cancels`]). The answer is posted once it comes, and the post
+    /// given up after [`ANSWER_WITHIN`]. It is answered with `asks`, the
+    /// call's whose stream it came on, if the call has one of its own, and
+    /// otherwise with the connection's. False, with nothing done, for what is
+    /// no request, for a `ping`, and while nothing answers them.
+    fn answer_off(
+        &self,
+        request: &Message,
+        session: Option<&str>,
+        asks: Option<&crate::Asks>,
+    ) -> bool {
+        let asks = asks.cloned().or_else(|| self.asker.asks());
+        let (Some(asks), Some(id), true) = (
+            asks,
+            request.id.clone(),
+            request.is_request() && request.method() != Some(method::PING),
+        ) else {
+            return false;
+        };
+        let answering = asks(request.clone());
+        let (me, session) = (self.me.clone(), session.map(str::to_string));
+        // Under the lock, so that one answered at once still finds itself
+        // there to remove.
+        let mut asking = self
+            .asker
+            .asking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let asked = id.clone();
+        let task = tokio::spawn(async move {
+            let answer = answering.await;
+            let Some(me) = me.upgrade() else { return };
+            {
+                let mut asking = me
+                    .asker
+                    .asking
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if asking
+                    .get(&asked)
+                    .is_some_and(|ours| ours.id() == tokio::task::id())
+                {
+                    asking.remove(&asked);
+                }
+            }
+            me.post_answer(&answer, session.as_deref()).await;
+        });
+        if let Some(earlier) = asking.insert(id, task.abort_handle()) {
+            earlier.abort();
+        }
+        true
+    }
+
+    /// Post `answer`, to a request the server sent its client, under
+    /// `session`: given up after [`ANSWER_WITHIN`], as the server's own wait
+    /// for it will be. What becomes of it goes unsaid: a session it finds
+    /// ended is the next request's, or the stream's, to find.
+    async fn post_answer(&self, answer: &Message, session: Option<&str>) {
+        let protocol_version = self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Ok(headers) = post_headers(
+            answer,
+            session,
+            protocol_version.as_deref(),
+            &self.params,
+            &HeaderMap::new(),
+        ) else {
+            return;
+        };
+        let body = answer.to_json_line();
+        let post = |mut sent: HeaderMap| {
+            sent.extend(headers.clone());
+            self.client
+                .post(&self.endpoint)
+                .headers(sent)
+                .body(body.clone())
+        };
+        let posted = send_authorized(self.auth.as_deref(), &self.endpoint, &post);
+        if let Ok(Ok(resp)) = tokio::time::timeout(ANSWER_WITHIN, posted).await {
+            self.watch.observe(&resp);
+        }
+    }
+
+    /// The standalone `GET` stream of a 2025-11-25 endpoint, under the
+    /// session and revision its `initialize` settled, read until it ends
+    /// ([`Exchange::listen`]). A `405` says the endpoint offers none.
+    async fn get_stream(
+        &self,
+        along: &(dyn Fn(Message) + Send + Sync),
+        opened: &(dyn Fn() + Send + Sync),
+    ) -> Result<Listened, TransportError> {
+        let session = self
+            .session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let protocol_version = self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        if let Some(sid) = &session {
+            headers.insert(
+                HeaderName::from_static("mcp-session-id"),
+                header_value(sid)?,
+            );
+        }
+        if let Some(version) = &protocol_version {
+            headers.insert(
+                header_name(wire::header::PROTOCOL_VERSION)?,
+                header_value(version)?,
+            );
+        }
+        let resp = send_authorized(self.auth.as_deref(), &self.endpoint, &|mut sent| {
+            sent.extend(headers.clone());
+            self.client.get(&self.endpoint).headers(sent)
+        })
+        .await?;
+        self.watch.observe(&resp);
+        let status = resp.status();
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(Listened::NotOffered);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            // As on a POST: the upstream has ended the session.
+            return Err(TransportError::SessionExpired);
+        }
+        if !status.is_success() {
+            return Err(TransportError::Http(format!(
+                "GET {} returned {status}",
+                self.endpoint
+            )));
+        }
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if !content_type.contains("text/event-stream") {
+            return Err(TransportError::Http(format!(
+                "GET {} answered with {content_type:?}, not a stream",
+                self.endpoint
+            )));
+        }
+        opened();
+        let mut parser = SseParser::default();
+        let mut stream = resp.bytes_stream();
+        loop {
+            let (events, ended) = match stream.next().await {
+                Some(chunk) => (parser.feed(&chunk.map_err(http_error)?)?, false),
+                None => (parser.finish(), true),
+            };
+            for ev in events {
+                let Some(message) = parse_message(&ev.data) else {
+                    continue;
+                };
+                if message.is_notification() {
+                    // One that gives up a request being answered is for
+                    // MCPdef alone.
+                    if !self.asker.cancels(&message) {
+                        along(message);
+                    }
+                    continue;
+                }
+                // A request on it is answered as one in an answer is, with a
+                // POST of its own: by what answers them, off the stream, which
+                // goes on being read. A `ping`, or any with nothing to answer
+                // it, is answered at once. A response on it answers nothing
+                // asked here, and goes nowhere.
+                // One on this stream is no call's.
+                if self.answer_off(&message, session.as_deref(), None) {
+                    continue;
+                }
+                let Some(answer) = answer_request(&message) else {
+                    continue;
+                };
+                let headers = post_headers(
+                    &answer,
+                    session.as_deref(),
+                    protocol_version.as_deref(),
+                    &self.params,
+                    &HeaderMap::new(),
+                )?;
+                let body = answer.to_json_line();
+                let post = |mut sent: HeaderMap| {
+                    sent.extend(headers.clone());
+                    self.client
+                        .post(&self.endpoint)
+                        .headers(sent)
+                        .body(body.clone())
+                };
+                let posted = send_authorized(self.auth.as_deref(), &self.endpoint, &post);
+                // Bounded, as the stream is not: an answer the server takes
+                // no time to take holds up no more of what it says, nor the
+                // end of the stream. Past the bound it is given up, as the
+                // server's own wait for it will be.
+                let Ok(resp) = tokio::time::timeout(ANSWER_WITHIN, posted).await else {
+                    continue;
+                };
+                let resp = resp?;
+                self.watch.observe(&resp);
+                if resp.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+                    return Err(TransportError::SessionExpired);
+                }
+            }
+            if ended {
+                return Ok(Listened::Ended);
+            }
+        }
     }
 }
 
@@ -953,8 +1377,14 @@ impl Exchange for Streamable {
 ///
 /// An SSE stream is read as it comes. A 2025-11-25 server may send a request
 /// of its own on it, such as an `elicitation/create`, and wait for the answer
-/// before it goes on; that is answered at once, with a POST of its own
-/// ([`answer_request`]), and returned with the rest.
+/// before it goes on. On `answering`'s endpoint, what answers them for this
+/// call takes it, or else what answers them for the connection, off the
+/// stream ([`Streamable::answer_off`]), which goes on being read: so
+/// a `notifications/cancelled` the server sends for it is heard, and gives it
+/// up. Otherwise, and for a `ping`, it is answered at once, with a POST of its
+/// own ([`answer_request`]), and returned with the rest. A notification on it
+/// goes to `along` as soon as it is read, if there is one, and is not
+/// returned.
 #[allow(clippy::too_many_arguments)]
 async fn post_to(
     client: &reqwest::Client,
@@ -965,8 +1395,11 @@ async fn post_to(
     msg: &Message,
     watch: &TlsWatch,
     params: &ParamHeaders,
+    forward: &HeaderMap,
+    along: Option<&(dyn Fn(Message) + Send + Sync)>,
+    answering: Option<Answerer<'_>>,
 ) -> Result<ModernPost, TransportError> {
-    let headers = post_headers(msg, session_id, protocol_version, params)?;
+    let headers = post_headers(msg, session_id, protocol_version, params, forward)?;
     let body = msg.to_json_line();
     let resp = send_authorized(auth, endpoint, &|mut sent| {
         sent.extend(headers.clone());
@@ -999,12 +1432,20 @@ async fn post_to(
     if carries_body && content_type.contains("text/event-stream") {
         // What the server asks, it asks under the session this was sent in.
         let session = session_id_returned.as_deref().or(session_id);
+        // Handed on as it is read only on a success. An error status's body
+        // is collected as before: its JSON-RPC error still reaches the caller,
+        // and nothing in it is handed on ahead of the error, or of a session
+        // the server has ended.
+        let along = along.filter(|_| status.is_success());
+        // Progress belongs to its request until that is answered: what a
+        // server says of it after its answer has no one to go to.
+        let mut answered = false;
         let mut parser = SseParser::default();
         let mut stream = resp.bytes_stream();
         let mut ended = false;
         while !ended {
             let events = match stream.next().await {
-                Some(chunk) => parser.feed(&chunk.map_err(http_error)?),
+                Some(chunk) => parser.feed(&chunk.map_err(http_error)?)?,
                 // Flush a final unterminated event.
                 None => {
                     ended = true;
@@ -1012,10 +1453,40 @@ async fn post_to(
                 }
             };
             for ev in events {
-                let read = messages.len();
-                push_message(&ev.data, &mut messages);
-                for answer in messages[read..].iter().filter_map(answer_request) {
-                    let headers = post_headers(&answer, session, protocol_version, params)?;
+                let Some(message) = parse_message(&ev.data) else {
+                    continue;
+                };
+                // One that gives up a request being answered is for MCPdef
+                // alone.
+                if message.is_notification()
+                    && answering.is_some_and(|by| by.endpoint.asker.cancels(&message))
+                {
+                    continue;
+                }
+                if let (true, Some(along)) = (message.is_notification(), along) {
+                    if !(answered && message.method() == Some(method::PROGRESS)) {
+                        along(message);
+                    }
+                    continue;
+                }
+                // The reply as the mux takes it: under this request's id, or
+                // under none, from a server that could not read the id.
+                answered |= message.is_response() && (message.id.is_none() || message.id == msg.id);
+                // The server waits for this answer before it goes on: taken
+                // off the stream, or answered now.
+                if answering.is_some_and(|by| by.endpoint.answer_off(&message, session, by.asks)) {
+                    continue;
+                }
+                let answer = answer_request(&message);
+                messages.push(message);
+                if let Some(answer) = answer {
+                    let headers = post_headers(
+                        &answer,
+                        session,
+                        protocol_version,
+                        params,
+                        &HeaderMap::new(),
+                    )?;
                     let body = answer.to_json_line();
                     let resp = send_authorized(auth, endpoint, &|mut sent| {
                         sent.extend(headers.clone());
@@ -1058,12 +1529,15 @@ async fn post_to(
 /// The headers a POST of `msg` goes with, besides `[server.auth]`'s: the
 /// session and the revision it is sent under, and the 2026-07-28 mirrored
 /// headers when `msg` is a modern request: the standard ones, and the
-/// `Mcp-Param-{Name}` ones its tool's annotations in `params` ask for.
+/// `Mcp-Param-{Name}` ones its tool's annotations in `params` ask for. A
+/// modern request also carries on the `Mcp-Param-*` headers in `forward`, the
+/// ones its client sent that no annotation names.
 fn post_headers(
     msg: &Message,
     session_id: Option<&str>,
     protocol_version: Option<&str>,
     params: &ParamHeaders,
+    forward: &HeaderMap,
 ) -> Result<HeaderMap, TransportError> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1103,8 +1577,26 @@ fn post_headers(
             );
         }
     }
+    let modern = !mirrored.is_empty();
     for (name, value) in mirrored {
         headers.insert(header_name(name)?, header_value(&value)?);
+    }
+    // A client's `Mcp-Param-*` headers no annotation names, as it sent them:
+    // "Intermediate servers that do not recognize an `Mcp-Param-{Name}`
+    // header MUST forward it and otherwise ignore it". Only those, and only on
+    // the wire they belong to. One the tool's annotations name now, after a
+    // re-list since the client's call was checked, is not the client's to
+    // send: it is made below from the body, or left out with it.
+    if modern && !forward.is_empty() {
+        let annotated = params.names(msg);
+        for (name, value) in forward {
+            let named = name.as_str();
+            if named.starts_with(wire::header::PARAM_PREFIX)
+                && !annotated.iter().any(|a| a == named)
+            {
+                headers.append(name.clone(), value.clone());
+            }
+        }
     }
     // Derived here, from the message being sent, for the same reason: what
     // goes upstream is what the gateway made of the call, its argument
@@ -1241,7 +1733,11 @@ async fn legacy_sse_loop(
                 Ok(b) => b,
                 Err(_) => break,
             };
-            for ev in parser.feed(bytes.as_ref()) {
+            // An event that never ends is a stream that broke.
+            let Ok(events) = parser.feed(bytes.as_ref()) else {
+                break;
+            };
+            for ev in events {
                 if let Some(id) = &ev.id {
                     *last_event_id.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some(id.clone());
@@ -1298,13 +1794,16 @@ fn is_stale(new_id: &str, last_delivered: &Option<String>) -> bool {
 }
 
 fn push_message(data: &str, out: &mut Vec<Message>) {
+    out.extend(parse_message(data));
+}
+
+/// The JSON-RPC message in `data`, if it holds one.
+fn parse_message(data: &str) -> Option<Message> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
-        return;
+        return None;
     }
-    if let Ok(m) = Message::from_json_line(trimmed) {
-        out.push(m);
-    }
+    Message::from_json_line(trimmed).ok()
 }
 
 /// Resolve an SSE `endpoint` value against the SSE URL's origin. Absolute URLs
@@ -1338,36 +1837,128 @@ struct SseEvent {
 }
 
 /// An incremental SSE parser: feed byte chunks, get back complete events.
-/// Line endings are normalized; events are separated by a blank line.
+/// Line endings are made `\n` as they come, a CR that ends one chunk with
+/// the LF that may start the next; events are separated by a blank line. An
+/// event is held as bytes, and read as UTF-8 once it has ended, so that a
+/// char split across two chunks reads as itself.
 #[derive(Default)]
 struct SseParser {
-    buf: String,
+    /// What has come and not yet made an event.
+    buf: Vec<u8>,
+    /// How far `buf` has been searched for an event's end: a chunk is
+    /// searched once, not again with each one after it.
+    seen: usize,
+    /// The last byte taken was a CR: an LF that comes next ends the same
+    /// line.
+    cr: bool,
+    /// The most `buf` has held.
+    #[cfg(test)]
+    held_most: usize,
 }
 
-impl SseParser {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        let chunk = String::from_utf8_lossy(bytes)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
-        self.buf.push_str(&chunk);
+/// The most an SSE event may take before the blank line that ends it, its
+/// `data:` lines and all. One that runs past it ends the stream it came on,
+/// whether or not it has ended: a peer that never ends an event cannot make
+/// MCPdef hold all it sends, and one that ends it past the cap gets nothing
+/// for it either.
+const SSE_EVENT_MAX: usize = 16 * 1024 * 1024;
 
+/// How much of a chunk is taken in at a time. What is held is judged after
+/// each piece, so it stays within the cap and a piece, however much a
+/// transport hands over in one read.
+const SSE_PIECE: usize = 64 * 1024;
+
+impl SseParser {
+    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, TransportError> {
         let mut events = Vec::new();
-        while let Some(pos) = self.buf.find("\n\n") {
-            let raw: String = self.buf[..pos].to_string();
-            self.buf.drain(..pos + 2);
-            if let Some(ev) = parse_event(&raw) {
-                events.push(ev);
+        for piece in bytes.chunks(SSE_PIECE) {
+            self.take(piece);
+            self.split(&mut events)?;
+        }
+        Ok(events)
+    }
+
+    /// Hold `piece`, each CR, LF and CRLF in it made one LF.
+    fn take(&mut self, piece: &[u8]) {
+        let mut rest = piece;
+        while let Some((&first, after)) = rest.split_first() {
+            if self.cr && first == b'\n' {
+                // The LF of a CRLF whose CR came last.
+                self.cr = false;
+                rest = after;
+                continue;
+            }
+            let line = rest.iter().position(|&b| b == b'\r');
+            let line = line.unwrap_or(rest.len());
+            self.buf.extend_from_slice(&rest[..line]);
+            self.cr = line < rest.len();
+            if self.cr {
+                self.buf.push(b'\n');
+                rest = &rest[line + 1..];
+            } else {
+                rest = &[];
             }
         }
-        events
+        #[cfg(test)]
+        {
+            self.held_most = self.held_most.max(self.buf.len());
+        }
+    }
+
+    /// Read out each event that has ended. One that runs past the cap, ended
+    /// or not, is refused, before any of it is copied out.
+    fn split(&mut self, events: &mut Vec<SseEvent>) -> Result<(), TransportError> {
+        let mut start = 0;
+        loop {
+            // From the last byte searched, so that an end split across two
+            // chunks is found, but not back into the end just read.
+            let from = self.seen.saturating_sub(1).max(start);
+            let Some(at) = self.buf[from..].windows(2).position(|two| two == b"\n\n") else {
+                break;
+            };
+            let end = from + at;
+            if end - start > SSE_EVENT_MAX {
+                return Err(self.overrun());
+            }
+            if let Some(ev) = parse_event(&String::from_utf8_lossy(&self.buf[start..end])) {
+                events.push(ev);
+            }
+            start = end + 2;
+            self.seen = start;
+        }
+        self.buf.drain(..start);
+        self.seen = self.buf.len();
+        // What is held is an event not yet ended, and perhaps the first LF of
+        // the blank line that will end it.
+        let pending = self.buf.len() - usize::from(self.buf.last() == Some(&b'\n'));
+        if pending > SSE_EVENT_MAX {
+            return Err(self.overrun());
+        }
+        Ok(())
+    }
+
+    /// An event ran past [`SSE_EVENT_MAX`]: let go of all that is held, and
+    /// say so.
+    fn overrun(&mut self) -> TransportError {
+        self.buf = Vec::new();
+        self.seen = 0;
+        self.cr = false;
+        TransportError::Decode(format!(
+            "an SSE event ran past {} MiB before it ended",
+            SSE_EVENT_MAX >> 20
+        ))
     }
 
     /// Flush any buffered, unterminated final event (a body that ends without a
     /// trailing blank line). Returns an empty vec if nothing is buffered — so,
     /// unlike feeding a synthetic `\n\n`, it never emits a spurious empty event.
     fn finish(&mut self) -> Vec<SseEvent> {
+        self.seen = 0;
+        self.cr = false;
         let raw = std::mem::take(&mut self.buf);
-        parse_event(&raw).into_iter().collect()
+        parse_event(&String::from_utf8_lossy(&raw))
+            .into_iter()
+            .collect()
     }
 }
 
@@ -1417,13 +2008,88 @@ mod tests {
         assert_eq!(retry_after("soon", now), None);
     }
 
+    /// A 2026-07-28 request carries on the client's `Mcp-Param-*` headers no
+    /// annotation names, every value as it came; a 2025-11-25 one carries
+    /// none; and a name the tool's annotations make now is made from the body
+    /// or left out with it, never forwarded.
+    #[test]
+    fn a_modern_request_carries_on_the_params_no_annotation_names() {
+        use serde_json::json;
+        let schema = json!({ "type": "object", "properties": {
+            "region": { "type": "string", "x-mcp-header": "Region" } } });
+        let params = ParamHeaders::default();
+        params.set(Arc::new(HashMap::from([(
+            "execute_sql".to_string(),
+            wire::param_headers(&schema).unwrap(),
+        )])));
+        let mut forward = HeaderMap::new();
+        forward.append("mcp-param-tenant", HeaderValue::from_static("acme"));
+        forward.append("mcp-param-tenant", HeaderValue::from_static("beta"));
+        forward.append("mcp-param-region", HeaderValue::from_static("eu-central1"));
+        forward.append("x-not-a-param", HeaderValue::from_static("no"));
+        let call = |arguments: serde_json::Value, modern: bool| {
+            let mut params = json!({ "name": "execute_sql", "arguments": arguments });
+            if modern {
+                params["_meta"] =
+                    json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
+            }
+            Message::request(mcpdef_core::Id::Num(1), method::TOOLS_CALL, Some(params))
+        };
+        let values = |headers: &HeaderMap, name: &str| -> Vec<String> {
+            headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+
+        let sent = post_headers(
+            &call(json!({ "region": "us-west1" }), true),
+            None,
+            None,
+            &params,
+            &forward,
+        )
+        .unwrap();
+        assert_eq!(values(&sent, "mcp-param-tenant"), ["acme", "beta"]);
+        assert_eq!(
+            values(&sent, "mcp-param-region"),
+            ["us-west1"],
+            "made from the body"
+        );
+        assert!(sent.get("x-not-a-param").is_none());
+
+        let sent = post_headers(&call(json!({}), true), None, None, &params, &forward).unwrap();
+        assert!(
+            sent.get("mcp-param-region").is_none(),
+            "left out with the body's"
+        );
+        assert_eq!(values(&sent, "mcp-param-tenant"), ["acme", "beta"]);
+
+        let sent = post_headers(
+            &call(json!({ "region": "us-west1" }), false),
+            None,
+            Some("2025-11-25"),
+            &params,
+            &forward,
+        )
+        .unwrap();
+        assert!(
+            sent.keys()
+                .all(|name| !name.as_str().starts_with(wire::header::PARAM_PREFIX)),
+            "a 2025-11-25 request has no such headers: {sent:?}"
+        );
+    }
+
     #[test]
     fn sse_parser_splits_events_across_chunks() {
         let mut p = SseParser::default();
         // event split across two feeds
-        let mut evs = p.feed(b"event: endpoint\ndata: /mes");
+        let mut evs = p.feed(b"event: endpoint\ndata: /mes").unwrap();
         assert!(evs.is_empty());
-        evs = p.feed(b"sages\n\nevent: message\ndata: {\"x\":1}\n\n");
+        evs = p
+            .feed(b"sages\n\nevent: message\ndata: {\"x\":1}\n\n")
+            .unwrap();
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[0].event.as_deref(), Some("endpoint"));
         assert_eq!(evs[0].data, "/messages");
@@ -1434,10 +2100,134 @@ mod tests {
     #[test]
     fn sse_parser_handles_crlf_id_and_multiline_data() {
         let mut p = SseParser::default();
-        let evs = p.feed(b"id: 7\r\ndata: a\r\ndata: b\r\n\r\n");
+        let evs = p.feed(b"id: 7\r\ndata: a\r\ndata: b\r\n\r\n").unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].id.as_deref(), Some("7"));
         assert_eq!(evs[0].data, "a\nb");
+    }
+
+    #[test]
+    fn an_event_whose_end_spans_two_chunks_is_found_once_both_came() {
+        let mut p = SseParser::default();
+        assert!(p.feed(b"data: {\"a\":1}\n").unwrap().is_empty());
+        let evs = p.feed(b"\ndata: {\"b\":2}\n\n").unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].data, "{\"a\":1}");
+        assert_eq!(evs[1].data, "{\"b\":2}");
+        // A multi-byte char at a chunk's end does not trip the search.
+        assert!(p.feed("data: \u{e9}".as_bytes()).unwrap().is_empty());
+        assert_eq!(p.feed(b"\n\n").unwrap()[0].data, "\u{e9}");
+    }
+
+    #[test]
+    fn an_event_that_never_ends_is_refused_past_the_cap() {
+        let mut p = SseParser::default();
+        let line = vec![b'x'; 1024 * 1024];
+        let mut fed = p.feed(b"data: ").map(|_| ());
+        for _ in 0..=(SSE_EVENT_MAX >> 20) {
+            fed = p.feed(&line).map(|_| ());
+            if fed.is_err() {
+                break;
+            }
+        }
+        assert!(
+            matches!(fed, Err(TransportError::Decode(ref why)) if why.contains("16 MiB")),
+            "{fed:?}"
+        );
+        // What was held is let go, and what comes after reads as before.
+        assert_eq!(p.feed(b"data: ok\n\n").unwrap()[0].data, "ok");
+    }
+
+    #[test]
+    fn an_event_that_ends_past_the_cap_is_refused_as_one_that_never_ends() {
+        let past = |fed: Result<Vec<SseEvent>, TransportError>| matches!(fed, Err(TransportError::Decode(ref why)) if why.contains("16 MiB"));
+        // Held up to the cap, and ended in the next chunk, one byte past it.
+        let mut p = SseParser::default();
+        let mut held = 0;
+        let line = vec![b'x'; 1024 * 1024];
+        assert!(p.feed(b"data: ").unwrap().is_empty());
+        held += 6;
+        while held + line.len() <= SSE_EVENT_MAX {
+            assert!(p.feed(&line).unwrap().is_empty());
+            held += line.len();
+        }
+        assert!(p
+            .feed(&vec![b'x'; SSE_EVENT_MAX - held])
+            .unwrap()
+            .is_empty());
+        assert!(past(p.feed(b"x\n\n")));
+        assert_eq!(p.feed(b"data: ok\n\n").unwrap()[0].data, "ok");
+
+        // In one chunk, its end and all: one byte past the cap is refused,
+        // and an event of the cap itself is taken.
+        let event = |size: usize| {
+            let mut event = b"data: ".to_vec();
+            event.resize(size, b'x');
+            event.extend_from_slice(b"\n\n");
+            event
+        };
+        let mut p = SseParser::default();
+        assert!(past(p.feed(&event(SSE_EVENT_MAX + 1))));
+        let evs = p.feed(&event(SSE_EVENT_MAX)).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data.len(), SSE_EVENT_MAX - 6);
+    }
+
+    #[test]
+    fn an_event_of_the_cap_whose_blank_line_is_split_across_chunks_is_taken() {
+        let mut event = b"data: ".to_vec();
+        event.resize(SSE_EVENT_MAX, b'x');
+        event.push(b'\n');
+        let mut p = SseParser::default();
+        assert!(p.feed(&event).unwrap().is_empty());
+        let evs = p.feed(b"\n").unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data.len(), SSE_EVENT_MAX - 6);
+    }
+
+    #[test]
+    fn a_char_or_a_crlf_split_across_chunks_reads_as_itself() {
+        let mut p = SseParser::default();
+        // The two bytes of an "\u{e9}", each in a chunk of its own.
+        assert!(p.feed(b"data: caf\xc3").unwrap().is_empty());
+        assert_eq!(p.feed(b"\xa9\n\n").unwrap()[0].data, "caf\u{e9}");
+        // A CRLF split between its CR and its LF ends one line, not two: the
+        // event goes on past it.
+        assert!(p.feed(b"data: a\r").unwrap().is_empty());
+        let evs = p.feed(b"\ndata: b\r\n\r\n").unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, "a\nb");
+        // A CR alone ends a line too, and two end the event.
+        let evs = p.feed(b"data: c\rdata: d\r\r").unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, "c\nd");
+    }
+
+    #[test]
+    fn a_chunk_is_taken_in_a_piece_at_a_time() {
+        // Events that end, past the cap together, in one chunk: each is read,
+        // as the cap is an event's.
+        let mut chunk = Vec::new();
+        for n in 0..20u8 {
+            chunk.extend_from_slice(b"data: ");
+            chunk.resize(chunk.len() + 1024 * 1024, b'0' + n % 10);
+            chunk.extend_from_slice(b"\n\n");
+        }
+        let mut p = SseParser::default();
+        let evs = p.feed(&chunk).unwrap();
+        assert_eq!(evs.len(), 20);
+        assert!(evs.iter().all(|ev| ev.data.len() == 1024 * 1024));
+        // One that never ends, in a chunk far past the cap, is refused as it
+        // is taken in: what is held never runs more than a piece past the cap.
+        let mut p = SseParser::default();
+        let mut chunk = b"data: ".to_vec();
+        chunk.resize(3 * SSE_EVENT_MAX, b'x');
+        assert!(p.feed(&chunk).is_err());
+        assert!(
+            p.held_most <= SSE_EVENT_MAX + SSE_PIECE + 1,
+            "held {} bytes",
+            p.held_most
+        );
     }
 
     #[test]
@@ -1457,7 +2247,10 @@ mod tests {
     fn sse_parser_finish_flushes_unterminated_event_without_spurious_empties() {
         let mut p = SseParser::default();
         // No trailing blank line, so feed() yields nothing yet.
-        assert!(p.feed(b"event: message\ndata: {\"a\":1}").is_empty());
+        assert!(p
+            .feed(b"event: message\ndata: {\"a\":1}")
+            .unwrap()
+            .is_empty());
         let evs = p.finish();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].data, "{\"a\":1}");

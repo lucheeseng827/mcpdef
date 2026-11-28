@@ -96,8 +96,8 @@ async fn test(
         .config
         .load()
         .gateway
-        .upstream_timeout_ms
-        .map_or(TEST_TIMEOUT, Duration::from_millis);
+        .upstream_timeout_set()
+        .unwrap_or(TEST_TIMEOUT);
     match s.gateway.ping_upstream(&id, timeout).await {
         Ok(answer) => {
             let peer = caller.peer.to_string();

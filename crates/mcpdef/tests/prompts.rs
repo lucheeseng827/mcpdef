@@ -456,10 +456,11 @@ async fn the_gateway_offers_prompts_when_a_server_exposes_some() {
         init.result.unwrap()["capabilities"],
         json!({ "tools": {}, "prompts": {}, "completions": {} })
     );
+    // A 2026-07-28 client is offered word of a change, on a listen stream.
     let discover = s.send(method::SERVER_DISCOVER, None).await;
     assert_eq!(
         discover.result.unwrap()["capabilities"]["prompts"],
-        json!({})
+        json!({ "listChanged": true })
     );
 }
 

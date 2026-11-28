@@ -286,13 +286,15 @@ struct Posted {
 
 /// `POST /api/v1/config/validate` (admin): `{ valid, problems }` for a
 /// config's text, parsed and checked as `mcpdef validate` checks one, and
-/// never applied. Nothing it names is read or run: no file, no command.
+/// never applied. Nothing it names is read or run: no file, no command, and
+/// no environment variable (`${VAR}` is left as written, so a posted config
+/// cannot read the gateway's environment back through an error message).
 async fn validate(body: Result<Json<Posted>, JsonRejection>) -> Response {
     let posted = match body {
         Ok(Json(posted)) => posted,
         Err(e) => return problem(StatusCode::BAD_REQUEST, "Bad request", e.body_text()),
     };
-    let problems = match Config::parse(&posted.text) {
+    let problems = match Config::parse_literal(&posted.text) {
         Ok(cfg) => cfg.validate(),
         Err(e) => vec![format!("{e:#}")],
     };
