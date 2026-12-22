@@ -462,7 +462,22 @@ pub fn export(
     seal: Option<(&str, u64)>,
     out: &mut impl Write,
 ) -> Result<Exported, ExportError> {
-    let mut file = BufReader::new(File::open(path.as_ref())?);
+    let file = File::open(path.as_ref())?;
+    // Of a format this release reads, before anything is signed.
+    crate::readable(&file)?;
+    signed(file, key, seal, out)
+}
+
+/// [`export`] of the ledger `file`, whose format was read as it was opened.
+/// Its first record is checked again as it is read: one appended since is
+/// the ledger's first all the same.
+fn signed(
+    file: File,
+    key: &SigningKey,
+    seal: Option<(&str, u64)>,
+    out: &mut impl Write,
+) -> Result<Exported, ExportError> {
+    let mut file = BufReader::new(file);
     let mut receipts = Receipts::new(key);
     let (mut records, mut head, mut line) = (0u64, GENESIS.to_string(), Vec::new());
     loop {
@@ -477,6 +492,9 @@ pub fn export(
         let text = std::str::from_utf8(&line).map_err(|e| corrupt(e.to_string()))?;
         if text.trim().is_empty() {
             continue;
+        }
+        if records == 0 {
+            crate::first_record(text.as_bytes())?;
         }
         let rec: Record = serde_json::from_str(text).map_err(|e| corrupt(e.to_string()))?;
         if rec.seq != records || rec.prev_hash != head || rec.compute_hash() != rec.hash {
@@ -800,6 +818,8 @@ mod tests {
             parent_id: None,
             tool_digest: None,
             hook: None,
+            instance: None,
+            ledger_format: None,
             extra: Default::default(),
             prev_hash: GENESIS.into(),
             hash: format!("{seq:064x}"),
@@ -1146,6 +1166,56 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_of_a_newer_format_is_not_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        Ledger::open(&path)
+            .unwrap()
+            .append(Entry {
+                agent: "agent:test".into(),
+                server: "github".into(),
+                method: Some("tools/call".into()),
+                tool: Some("list_issues".into()),
+                decision: Decision::Allow,
+                latency_ms: 1,
+                attrs: Attrs::default(),
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let newer = text.replacen("\"ledger_format\":1", "\"ledger_format\":2", 1);
+        assert_ne!(newer, text);
+        let refused = |result: Result<Exported, ExportError>, out: &[u8]| {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ExportError::Audit(AuditError::NewerFormat { found: 2 })
+                ),
+                "{err:?}"
+            );
+            assert!(out.is_empty(), "no receipt is written");
+        };
+        let header = newer.lines().next().unwrap();
+        for shown in [
+            newer.clone(),
+            format!("\u{c}\n\u{3000}\n{newer}"),
+            header.to_string(),
+        ] {
+            std::fs::write(&path, &shown).unwrap();
+            let mut out = Vec::new();
+            refused(export(&path, &key(), None, &mut out), &out);
+        }
+        // Appended once the export had opened the ledger and read its format:
+        // checked as it is read.
+        std::fs::write(&path, "").unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(!crate::readable(&file).unwrap());
+        std::fs::write(&path, &newer).unwrap();
+        let mut out = Vec::new();
+        refused(signed(file, &key(), None, &mut out), &out);
+    }
+
+    #[test]
     fn export_signs_a_ledger_that_verifies_and_refuses_one_that_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.log");
@@ -1176,8 +1246,10 @@ mod tests {
 
         let key = key();
         let mut out = Vec::new();
+        // The record that says the ledger's format is one of its records,
+        // and has no receipt: it records no request.
         let done = export(&path, &key, None, &mut out).unwrap();
-        assert_eq!((done.records, done.receipts), (3, 2));
+        assert_eq!((done.records, done.receipts), (4, 2));
         assert_eq!(done.head, last.hash);
         let text = String::from_utf8(out).unwrap();
         let checked = verify(text.as_bytes(), &keys_for(&key)).unwrap();
@@ -1187,19 +1259,19 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines[1]["payload"]["mcpdef"]["seq"], 2);
-        assert!(export(&path, &key, Some((&last.hash, 3)), &mut Vec::new()).is_ok());
+        assert_eq!(lines[1]["payload"]["mcpdef"]["seq"], 3);
+        assert!(export(&path, &key, Some((&last.hash, 4)), &mut Vec::new()).is_ok());
 
         // A seal it does not match, and a chain that is broken, are refused.
-        let err = export(&path, &key, Some((&last.hash, 4)), &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("the seal 4"), "{err}");
+        let err = export(&path, &key, Some((&last.hash, 5)), &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("the seal 5"), "{err}");
         let edited = std::fs::read_to_string(&path)
             .unwrap()
             .replace("list_issues", "list_users");
         std::fs::write(&path, edited).unwrap();
         let mut out = Vec::new();
         let err = export(&path, &key, None, &mut out).unwrap_err();
-        assert!(err.to_string().contains("broken at seq 0"), "{err}");
+        assert!(err.to_string().contains("broken at seq 1"), "{err}");
         assert!(out.is_empty());
     }
 

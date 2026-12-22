@@ -291,7 +291,7 @@ async fn each_upstream_sent_credentials_shows_when_they_were_taken_refused_and_e
         json!({ "error": "temporarily_unavailable" }),
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let (text, failed) = call(&gw, "oauth_echo").await;
+    let (text, failed) = call(&gw, "oauth__oauth_echo").await;
     assert!(failed, "{text}");
     let oauth = status(&gw, "oauth");
     assert_eq!(oauth.auth_failures, 1);
@@ -310,7 +310,7 @@ async fn each_upstream_sent_credentials_shows_when_they_were_taken_refused_and_e
     // fresh token too.
     mock.issues(json!({ "token_type": "Bearer", "expires_in": 3600 }));
     mock.answers("oauth", Some(StatusCode::UNAUTHORIZED));
-    let (text, failed) = call(&gw, "oauth_echo").await;
+    let (text, failed) = call(&gw, "oauth__oauth_echo").await;
     assert!(
         failed && text.contains("refused MCPdef's credentials"),
         "{text}"
@@ -328,7 +328,7 @@ async fn each_upstream_sent_credentials_shows_when_they_were_taken_refused_and_e
     // Taken again, and the refusal stays the last one.
     mock.answers("oauth", None);
     assert_eq!(
-        call(&gw, "oauth_echo").await,
+        call(&gw, "oauth__oauth_echo").await,
         ("oauth:ok".to_string(), false)
     );
     let credential = status(&gw, "oauth").credential.unwrap();
@@ -337,7 +337,7 @@ async fn each_upstream_sent_credentials_shows_when_they_were_taken_refused_and_e
 
     // A bearer refused, counted for its upstream alone.
     mock.answers("bearer", Some(StatusCode::UNAUTHORIZED));
-    let (text, failed) = call(&gw, "bearer_echo").await;
+    let (text, failed) = call(&gw, "bearer__bearer_echo").await;
     assert!(failed, "{text}");
     let bearer = status(&gw, "bearer");
     assert_eq!(bearer.auth_failures, 1);
@@ -679,9 +679,9 @@ async fn no_secret_a_url_or_a_credential_holds_is_in_anything_mcpdef_writes() {
         parsed["result"]["isError"] == false
     };
     // Taken, each of them.
-    assert!(call("oauth_echo").await);
-    assert!(call("bearer_echo").await);
-    assert!(call("keyed_echo").await);
+    assert!(call("oauth__oauth_echo").await);
+    assert!(call("bearer__bearer_echo").await);
+    assert!(call("keyed__keyed_echo").await);
     // The token expires, and the token endpoint refuses MCPdef, repeating
     // its client secret.
     mock.fails(
@@ -689,16 +689,16 @@ async fn no_secret_a_url_or_a_credential_holds_is_in_anything_mcpdef_writes() {
         json!({ "error": "invalid_client", "error_description": format!("bad {CLIENT_SECRET}") }),
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(!call("oauth_echo").await);
+    assert!(!call("oauth__oauth_echo").await);
     // Refused, then failed until it is down, with the URL named each time.
     mock.answers("keyed", Some(StatusCode::UNAUTHORIZED));
-    assert!(!call("keyed_echo").await);
+    assert!(!call("keyed__keyed_echo").await);
     mock.answers("keyed", Some(StatusCode::INTERNAL_SERVER_ERROR));
     for _ in 0..5 {
-        assert!(!call("keyed_echo").await);
+        assert!(!call("keyed__keyed_echo").await);
     }
     mock.answers("bearer", Some(StatusCode::UNAUTHORIZED));
-    assert!(!call("bearer_echo").await);
+    assert!(!call("bearer__bearer_echo").await);
     let answers = answers.join("\n");
 
     let mut routes = Vec::new();
@@ -733,7 +733,7 @@ async fn no_secret_a_url_or_a_credential_holds_is_in_anything_mcpdef_writes() {
     let servers_list = mcpdef(&["servers", "list", "--config", config_path]);
     let egress_show = mcpdef(&["egress", "show", "--config", config_path]);
     let validate = mcpdef(&["validate", "--config", config_path]);
-    let called = mcpdef(&["call", "--config", config_path, "keyed_echo"]);
+    let called = mcpdef(&["call", "--config", config_path, "keyed__keyed_echo"]);
     let pinned = mcpdef(&["tls", "pin", &far]);
 
     let masked_keyed = format!("http://***:***@{base}/keyed?api_key=***&v=2");

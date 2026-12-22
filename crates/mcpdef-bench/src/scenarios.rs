@@ -2,16 +2,17 @@
 //! The scenarios. Each starts its own gateway on its own scratch directory,
 //! so one scenario's ledger, pins and upstream processes never colour another's.
 
-use crate::gateway::{Features, Gateway, Upstream};
-use crate::load::{self, Budget, Expect, Load};
+use crate::bearer;
+use crate::gateway::{self, Features, Gateway, Upstream};
+use crate::load::{self, Budget, Expect, Load, Samples};
 use crate::mock::{self, HttpMock, MockTool};
-use crate::report::{Allowed, Denied, IdleRss, Params, Size, SlowNeighbour};
+use crate::report::{Allowed, Denied, IdleRss, Params, PerCallerFirstCall, Size, SlowNeighbour};
 use crate::stats::{summarize, Summary};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What every scenario needs: the binary under test, this binary (the stdio
 /// mock), a client, and the run's parameters.
@@ -122,11 +123,14 @@ pub struct CallResults {
 /// difference measured in one run.
 pub async fn allowed_and_denied(ctx: &Ctx, want: Calls) -> Result<CallResults> {
     let upstream = mock::spawn_http(vec![MockTool::fast("echo"), MockTool::fast("danger")]).await?;
+    let id = "upstream";
     let fronted = [Upstream::Http {
-        id: "upstream".into(),
+        id: id.into(),
         url: upstream.url.clone(),
         allow: vec!["echo".into()],
     }];
+    // Through the gateway, each tool by the name it lists it by.
+    let (echo, danger) = (gateway::listed(id, "echo"), gateway::listed(id, "danger"));
     let dir = tempfile::tempdir()?;
     let mut gateway = Gateway::start(
         &ctx.mcpdef,
@@ -182,14 +186,14 @@ pub async fn allowed_and_denied(ctx: &Ctx, want: Calls) -> Result<CallResults> {
         if want.allowed {
             eprintln!("  allowed/denied: {c} client(s) — through the gateway");
             let via = ctx
-                .measure(&gateway.url, None, &["echo"], Expect::Success, c)
+                .measure(&gateway.url, None, &[&echo], Expect::Success, c)
                 .await;
             out.allowed.push(Allowed::new(c, direct.clone(), via));
         }
         if want.denied {
             eprintln!("  allowed/denied: {c} client(s) — denied by the allowlist");
             let refused = ctx
-                .measure(&gateway.url, None, &["danger"], Expect::ToolError, c)
+                .measure(&gateway.url, None, &[&danger], Expect::ToolError, c)
                 .await;
             out.denied.push(Denied::new(c, &direct, refused));
         }
@@ -208,7 +212,7 @@ pub async fn allowed_and_denied(ctx: &Ctx, want: Calls) -> Result<CallResults> {
                 .await;
             eprintln!("  {name}: {c} client(s) — through the gateway, with a token");
             let via = ctx
-                .measure(&g.url, g.token.as_ref(), &["echo"], Expect::Success, c)
+                .measure(&g.url, g.token.as_ref(), &[&echo], Expect::Success, c)
                 .await;
             rows.push(Allowed::new(c, direct, via));
         }
@@ -218,6 +222,137 @@ pub async fn allowed_and_denied(ctx: &Ctx, want: Calls) -> Result<CallResults> {
         g.stop().await;
     }
     Ok(out)
+}
+
+/// How many new callers make a first call in [`per_caller`].
+pub const PER_CALLER_FIRST_CALLERS: usize = 32;
+
+/// What [`per_caller`] measured.
+#[derive(Debug)]
+pub struct PerCaller {
+    pub allowed: Vec<Allowed>,
+    pub first_call: PerCallerFirstCall,
+}
+
+/// The bearer call to a server set `isolation = "per-caller"`: each caller has
+/// an upstream instance of its own, opened by its first call. The upstream is
+/// an HTTP mock that gives each `initialize` a session, as a per-caller HTTP
+/// server needs, and is otherwise the call scenarios' mock.
+///
+/// Every timed call is made as one caller, the bench's token's subject, so the
+/// warm-up opens its instance and each timed call finds it open: the steady
+/// state, set against `allowed-bearer`'s shared server. Sixteen clients share
+/// that one caller, and so its one instance. Then [`PER_CALLER_FIRST_CALLERS`]
+/// new callers, one after another, each make one call, which opens their
+/// instance first: the cost of a caller's first call.
+pub async fn per_caller(ctx: &Ctx) -> Result<PerCaller> {
+    let upstream = mock::spawn_http_sessions(vec![MockTool::fast("echo")]).await?;
+    let id = "upstream";
+    let fronted = [Upstream::Http {
+        id: id.into(),
+        url: upstream.url.clone(),
+        allow: vec!["echo".into()],
+    }];
+    let echo = gateway::listed(id, "echo");
+    let dir = tempfile::tempdir()?;
+    let features = Features {
+        bearer: true,
+        per_caller: true,
+        ..Features::default()
+    };
+    let mut g = Gateway::start(&ctx.mcpdef, dir.path(), &fronted, features, &ctx.client)
+        .await
+        .context("starting the gateway for allowed-bearer-per-caller")?;
+
+    let mut allowed = Vec::new();
+    for &c in &ctx.params.concurrency {
+        eprintln!("  allowed-bearer-per-caller: {c} client(s) — straight to the upstream");
+        let direct = ctx
+            .measure(&upstream.url, None, &["echo"], Expect::Success, c)
+            .await;
+        eprintln!("  allowed-bearer-per-caller: {c} client(s) — through the gateway, to its caller's instance");
+        let via = ctx
+            .measure(&g.url, g.token.as_ref(), &[&echo], Expect::Success, c)
+            .await;
+        allowed.push(Allowed::new(c, direct, via));
+    }
+
+    eprintln!("  allowed-bearer-per-caller: {PER_CALLER_FIRST_CALLERS} new callers' first calls");
+    let mut samples = Samples::default();
+    let started = Instant::now();
+    for i in 0..PER_CALLER_FIRST_CALLERS {
+        let subject = format!("{}-caller-{i}", bearer::SUBJECT);
+        let token = bearer::token_for(&subject, gateway::TOKEN_LIFETIME)?;
+        let t0 = Instant::now();
+        let ok = load::call(
+            &ctx.client,
+            &g.url,
+            Some(&token),
+            i as u64 + 1,
+            &echo,
+            Expect::Success,
+        )
+        .await;
+        let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        match ok {
+            true => samples.micros.push(us),
+            false => samples.errors += 1,
+        }
+    }
+    samples.wall = started.elapsed();
+    g.stop().await;
+    // Each caller had an instance of its own only if the gateway opened one for
+    // each, under that caller: the bench's caller's, and each new caller's. A
+    // gateway that served them all from one would have measured the shared path.
+    let mut expected: Vec<String> = (0..PER_CALLER_FIRST_CALLERS)
+        .map(|i| format!("sub:{}-caller-{i}", bearer::SUBJECT))
+        .collect();
+    expected.push(format!("sub:{}", bearer::SUBJECT));
+    expected.sort();
+    // Said in the report, not returned as an error: the report is written
+    // before the run fails, so that what went wrong can be looked at.
+    let not_isolated = match instances_opened(&dir.path().join("audit").join("audit.log")) {
+        Ok(mut opened) => {
+            opened.sort();
+            (opened != expected).then(|| {
+                format!(
+                    "allowed-bearer-per-caller: the ledger records {} upstream instance(s) \
+                     opened, not one under each of the {} callers, so its calls may not each \
+                     have gone to their caller's own",
+                    opened.len(),
+                    expected.len()
+                )
+            })
+        }
+        Err(e) => Some(format!("allowed-bearer-per-caller: {e:#}")),
+    };
+    Ok(PerCaller {
+        allowed,
+        first_call: PerCallerFirstCall {
+            callers: PER_CALLER_FIRST_CALLERS,
+            first_call: summarize(&samples),
+            not_isolated,
+        },
+    })
+}
+
+/// The caller (`agent`) of each upstream instance the ledger at `path`
+/// records opening: its records of `kind = "upstream"` and `method = "up"`
+/// that name an `instance`. The gateway's own connections to a server, which
+/// it records under the same kind and method when one comes back, name none.
+fn instances_opened(path: &std::path::Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading the ledger {}", path.display()))?;
+    Ok(instance_openings(&text))
+}
+
+fn instance_openings(ledger: &str) -> Vec<String> {
+    ledger
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|r| r["kind"] == "upstream" && r["method"] == "up" && r["instance"].is_string())
+        .filter_map(|r| r["agent"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// Upstream transport for the slow-neighbour scenario.
@@ -254,6 +389,12 @@ pub async fn slow_neighbour(ctx: &Ctx, transport: Transport) -> Result<SlowNeigh
     let p = &ctx.params;
     let names: Vec<String> = (0..p.neighbour_upstreams)
         .map(|i| format!("t{i}"))
+        .collect();
+    // `t{i}` is the tool of the upstream `s{i}`.
+    let listed: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| gateway::listed(&format!("s{i}"), name))
         .collect();
     let mut mocks: Vec<HttpMock> = Vec::new(); // kept alive until the run ends
     let mut upstreams = Vec::with_capacity(names.len());
@@ -308,7 +449,7 @@ pub async fn slow_neighbour(ctx: &Ctx, transport: Transport) -> Result<SlowNeigh
             transport.name()
         )
     })?;
-    let fast: Vec<&str> = names[1..].iter().map(String::as_str).collect();
+    let fast: Vec<&str> = listed[1..].iter().map(String::as_str).collect();
     let c = p.neighbour_concurrency;
 
     eprintln!("  slow-neighbour ({}): warm-up", transport.name());
@@ -344,7 +485,7 @@ pub async fn slow_neighbour(ctx: &Ctx, transport: Transport) -> Result<SlowNeigh
     let busy = tokio::spawn(load::keep_busy(
         ctx.client.clone(),
         gateway.url.clone(),
-        names[0].clone(),
+        listed[0].clone(),
         Arc::clone(&stop),
     ));
     // Let the slow call get to the upstream before the fast ones start.
@@ -435,7 +576,12 @@ pub async fn idle_rss(ctx: &Ctx) -> Result<IdleRss> {
         .context("could not read the gateway's resident memory on this platform")?;
 
     eprintln!("  idle-rss: {} calls", p.idle_load_requests);
-    let tools: Vec<&str> = names.iter().map(String::as_str).collect();
+    let listed: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| gateway::listed(&format!("s{i}"), name))
+        .collect();
+    let tools: Vec<&str> = listed.iter().map(String::as_str).collect();
     ctx.load(
         &gateway.url,
         &tools,
@@ -464,4 +610,27 @@ pub async fn idle_rss(ctx: &Ctx) -> Result<IdleRss> {
         after_load_file_kb: after.file_kb,
         load_requests: p.idle_load_requests,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only an instance's opening counts, under its caller: not the
+    /// gateway's own connection to the server coming back, which names no
+    /// instance, nor an instance going down.
+    #[test]
+    fn only_instance_openings_are_counted_under_their_callers() {
+        let ledger = [
+            r#"{"seq":0,"agent":"mcpdef","method":"format","kind":"ledger"}"#,
+            r#"{"seq":1,"agent":"sub:a","server":"s","method":"up","kind":"upstream","instance":"1"}"#,
+            r#"{"seq":2,"agent":"mcpdef","server":"s","method":"up","kind":"upstream"}"#,
+            r#"{"seq":3,"agent":"sub:b","server":"s","method":"up","kind":"upstream","instance":"2"}"#,
+            r#"{"seq":4,"agent":"sub:a","server":"s","method":"down","kind":"upstream","instance":"1"}"#,
+            r#"{"seq":5,"agent":"sub:a","server":"s","method":"tools/call","tool":"echo"}"#,
+            "not json",
+        ]
+        .join("\n");
+        assert_eq!(instance_openings(&ledger), ["sub:a", "sub:b"]);
+    }
 }

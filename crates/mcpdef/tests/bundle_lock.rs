@@ -8,6 +8,7 @@
 
 use mcpdef::bundle::{self, Bundle, Floor, KID_PREFIX};
 use mcpdef::connect::build_gateway;
+use mcpdef::gateway::key_digest;
 use mcpdef::reload::{Outcome, Reloader, Snapshot, Trigger};
 use mcpdef::Gateway;
 use mcpdef_audit::receipt::{Keys, SigningKey};
@@ -154,6 +155,21 @@ fn told(records: &[Record]) -> Vec<(String, Option<String>, Option<u64>)> {
         .collect()
 }
 
+/// A `[gateway]` addition that takes client keys, and issues one to each of
+/// `tokens`, by its name.
+fn issuing(tokens: &[(&str, &str)]) -> String {
+    let mut text = "[gateway.auth]\nenabled = true\nmethods = [\"key\"]\n\n\
+                    [[role]]\nname = \"reader\"\ngrants = [\"a:echo\"]\n"
+        .to_string();
+    for (name, token) in tokens {
+        let sha256 = hex::encode(key_digest(token));
+        text.push_str(&format!(
+            "\n[[key]]\nname = {name:?}\nsha256 = {sha256:?}\nroles = [\"reader\"]\n"
+        ));
+    }
+    text
+}
+
 async fn eventually(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + limit;
     while Instant::now() < until {
@@ -185,7 +201,7 @@ async fn only_a_config_a_bundle_holds_is_reloaded_and_never_an_older_one() {
         why.contains("is not the config that") && why.contains(", revision 1, holds"),
         "{why}"
     );
-    assert!(echo(&gw, "delete_repo")
+    assert!(echo(&gw, "a__delete_repo")
         .await
         .contains("is not on the allowlist"));
     assert_eq!(reloader.digest(), serving);
@@ -195,7 +211,9 @@ async fn only_a_config_a_bundle_holds_is_reloaded_and_never_an_older_one() {
     node.apply(&node.sign(&two, 2));
     let outcome = reloader.reload(Trigger::Signal).await;
     assert!(matches!(outcome, Outcome::Applied(_)), "{outcome:?}");
-    assert!(echo(&gw, "delete_repo").await.starts_with("delete_repo:"));
+    assert!(echo(&gw, "a__delete_repo")
+        .await
+        .starts_with("delete_repo:"));
     let serving = reloader.digest().to_string();
 
     // The bundle before, put back with its config: older than the floor.
@@ -220,7 +238,7 @@ async fn only_a_config_a_bundle_holds_is_reloaded_and_never_an_older_one() {
     assert_eq!(rule, "bundle-unverified");
     let beside = bundle::beside(&node.config_path());
     assert!(why.starts_with(&format!("{}: ", beside.display())), "{why}");
-    assert!(echo(&gw, "echo").await.starts_with("echo:"));
+    assert!(echo(&gw, "a__echo").await.starts_with("echo:"));
     assert_eq!(reloader.digest(), serving);
 
     // Each audited with the bundle beside the config: its revision once its
@@ -236,6 +254,43 @@ async fn only_a_config_a_bundle_holds_is_reloaded_and_never_an_older_one() {
             ("deny".into(), s("bundle-unverified"), None),
         ]
     );
+}
+
+/// A config the bundle beside it does not let in takes no client key away,
+/// though it issues fewer: an older bundle put back, and a config changed in
+/// place, are each refused before anything in them is applied.
+#[tokio::test]
+async fn a_refused_bundle_takes_no_key_away() {
+    let node = Node::new();
+    let (kept, added) = ("mcpdef_key_kept", "mcpdef_key_added");
+    let r1 = node.sign(&node.config(&issuing(&[("kept", kept)]), &["echo"]), 1);
+    node.apply(&r1);
+    let (gw, mut reloader, _) = node.start().await;
+    let both = issuing(&[("kept", kept), ("added", added)]);
+    node.apply(&node.sign(&node.config(&both, &["echo"]), 2));
+    let outcome = reloader.reload(Trigger::Signal).await;
+    assert!(matches!(outcome, Outcome::Applied(_)), "{outcome:?}");
+    assert!(gw.issued_key(added).is_some());
+
+    // The bundle before, put back with its config, which does not issue
+    // the key added since.
+    node.carry_in(&r1);
+    assert_eq!(
+        refused(&reloader.reload(Trigger::Signal).await).0,
+        "bundle-older"
+    );
+    assert!(
+        gw.issued_key(added).is_some(),
+        "an older bundle took a key away"
+    );
+
+    // Changed in place, issuing neither: what no key signed.
+    std::fs::write(node.config_path(), node.config(&issuing(&[]), &["echo"])).unwrap();
+    assert_eq!(
+        refused(&reloader.reload(Trigger::Signal).await).0,
+        "bundle-unverified"
+    );
+    assert!(gw.issued_key(kept).is_some() && gw.issued_key(added).is_some());
 }
 
 #[tokio::test]

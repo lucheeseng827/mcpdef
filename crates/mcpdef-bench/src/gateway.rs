@@ -44,11 +44,19 @@ pub struct Features {
     pub bearer: bool,
     /// `[gateway] audit_fsync`: each ledger record on disk before its reply.
     pub fsync: bool,
+    /// Each `[[server]]` set `isolation = "per-caller"`, with room for
+    /// [`PER_CALLER_MAX_INSTANCES`] callers: each caller its own upstream
+    /// instance, told apart by its token's subject, so it goes with `bearer`.
+    pub per_caller: bool,
 }
+
+/// The `max_instances` of a per-caller server here: room for every caller a
+/// scenario makes, past the gateway's default of 16.
+pub const PER_CALLER_MAX_INSTANCES: usize = 64;
 
 /// How long the token a gateway with `bearer` is called with stays good: longer
 /// than any run.
-const TOKEN_LIFETIME: Duration = Duration::from_secs(4 * 3600);
+pub const TOKEN_LIFETIME: Duration = Duration::from_secs(4 * 3600);
 
 /// Resident memory of a process, in KiB.
 #[derive(Clone, Copy, Debug)]
@@ -212,7 +220,10 @@ fn free_port() -> Result<u16> {
 /// directory, the admin listener on `admin` when there is one, `[gateway.auth]`
 /// taking the bench's tokens with `bearer`, and one `[[server]]` per upstream
 /// with its allowlist. Everything else stays at its default, so what is measured
-/// is the default gateway.
+/// is the default gateway. Its tools are listed with their server's prefix, the
+/// default since 0.7.0, said outright so that a gateway from before then, which
+/// lists them as their servers name them by default, runs the same config: a
+/// call through it names [`listed`].
 pub fn render_config(
     dir: &Path,
     port: u16,
@@ -228,6 +239,7 @@ pub fn render_config(
     if features.fsync {
         let _ = writeln!(s, "audit_fsync = true");
     }
+    let _ = writeln!(s, "tool_namespace = \"prefix\"");
     if let Some(admin) = admin {
         let _ = writeln!(
             s,
@@ -260,11 +272,21 @@ pub fn render_config(
                 let _ = writeln!(s, "tools = {}", toml_list(allow));
             }
         }
+        if features.per_caller {
+            let _ = writeln!(s, "isolation = \"per-caller\"");
+            let _ = writeln!(s, "max_instances = {PER_CALLER_MAX_INSTANCES}");
+        }
     }
     s
 }
 
 /// A TOML basic string.
+/// The name a gateway on [`render_config`]'s config lists `tool`, of the
+/// upstream `id`, by, and that a call to it through the gateway names.
+pub fn listed(id: &str, tool: &str) -> String {
+    format!("{id}__{tool}")
+}
+
 fn toml_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -357,6 +379,10 @@ mod tests {
         assert!(cfg.contains("command = [\"/bin/mock\", \"mock-stdio\"]"));
         assert!(cfg.contains("tools = [\"t1\", \"t2\"]"));
         assert_eq!(cfg.matches("[[server]]").count(), 2);
+        // Under [gateway], before any table starts, whatever the default.
+        let gateway = cfg.split("\n[").next().unwrap();
+        assert!(gateway.contains("\ntool_namespace = \"prefix\"\n"), "{cfg}");
+        assert_eq!(listed("h", "echo"), "h__echo");
         assert!(!cfg.contains("[gateway.admin]"));
         assert!(!cfg.contains("[gateway.auth]"));
         assert!(!cfg.contains("audit_fsync"));
@@ -399,6 +425,39 @@ mod tests {
             cfg.contains(r#"jwks = "{\"keys\":[{\"kty\":\"RSA\""#),
             "{cfg}"
         );
+    }
+
+    #[test]
+    fn per_caller_sets_each_server_apart_for_each_caller() {
+        let per_caller = Features {
+            bearer: true,
+            per_caller: true,
+            ..Features::default()
+        };
+        let upstreams = [
+            Upstream::Http {
+                id: "h".into(),
+                url: "http://127.0.0.1:9/mcp".into(),
+                allow: vec!["echo".into()],
+            },
+            Upstream::Stdio {
+                id: "s".into(),
+                command: vec!["mock".into()],
+                allow: vec!["echo".into()],
+            },
+        ];
+        let cfg = render_config(Path::new("/tmp/run"), 7000, None, per_caller, &upstreams);
+        let isolated =
+            format!("\nisolation = \"per-caller\"\nmax_instances = {PER_CALLER_MAX_INSTANCES}\n");
+        assert_eq!(cfg.matches(&isolated).count(), 2, "{cfg}");
+        let shared = render_config(
+            Path::new("/tmp/run"),
+            7000,
+            None,
+            Features::default(),
+            &upstreams,
+        );
+        assert!(!shared.contains("isolation"), "{shared}");
     }
 
     #[cfg(target_os = "linux")]

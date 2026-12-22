@@ -145,11 +145,14 @@ async fn post_reply(c: &reqwest::Client, url: &str, msg: &Message) -> Message {
     Message::from_json_line(&resp.text().await.unwrap()).unwrap()
 }
 
+/// What the ledger recorded: its records after the first, which says its
+/// format.
 fn records(audit: &Path) -> Vec<Record> {
     std::fs::read_to_string(audit)
         .unwrap_or_default()
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| serde_json::from_str::<Record>(l).unwrap())
+        .filter(|r| r.kind.as_deref() != Some(mcpdef_audit::LEDGER_KIND))
         .collect()
 }
 
@@ -323,9 +326,10 @@ async fn the_ledger_stays_valid_under_load() {
         call.await.unwrap();
     }
 
+    // The 200, after the one that says the ledger's format.
     let report = verify(&audit).unwrap();
     assert!(report.ok(), "broken at {:?}", report.broken_at);
-    assert_eq!(report.records, 200);
+    assert_eq!(report.records, 201);
     let denied = records(&audit)
         .iter()
         .filter(|r| r.decision == "deny")

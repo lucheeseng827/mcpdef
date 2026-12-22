@@ -822,7 +822,7 @@ tools = ["bad_tool"]
             .post(format!("http://127.0.0.1:{listen}/mcp"))
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .body(call(1, "good_echo").to_json_line()),
+            .body(call(1, "good__good_echo").to_json_line()),
     )
     .await;
     let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
@@ -858,7 +858,8 @@ tools = ["bad_tool"]
             .header("accept", "application/json, text/event-stream")
             .body(call(n, tool).to_json_line())
     };
-    let pid: serde_json::Value = serde_json::from_str(&send(mcp(2, "good_pid")).await).unwrap();
+    let pid: serde_json::Value =
+        serde_json::from_str(&send(mcp(2, "good__good_pid")).await).unwrap();
     kill(pid["result"]["content"][0]["text"].as_str().unwrap());
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -870,7 +871,8 @@ tools = ["bad_tool"]
         assert!(Instant::now() < until, "not back: {servers}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let answer: serde_json::Value = serde_json::from_str(&send(mcp(3, "good_echo")).await).unwrap();
+    let answer: serde_json::Value =
+        serde_json::from_str(&send(mcp(3, "good__good_echo")).await).unwrap();
     assert_eq!(answer["result"]["isError"], false, "{answer}");
     let metrics = get("/metrics").await;
     assert!(

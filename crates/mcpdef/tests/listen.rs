@@ -13,6 +13,7 @@ use mcpdef::{
     UpstreamOptions, STDIO_INFLIGHT, STDIO_WAITING,
 };
 use mcpdef_audit::{read_all, Ledger};
+use mcpdef_auth::Principal;
 use mcpdef_core::wire::{meta_key, WireMode, SPEC_2026_07_28};
 use mcpdef_core::{method, Id, Message};
 use mcpdef_transport::{duplex_pair, Duplex, Transport};
@@ -916,6 +917,68 @@ async fn a_reload_that_no_longer_issues_its_key_ends_the_stream() {
     s.gw.set_keys(vec![]);
     assert_eq!(events.told().await, completion(4));
     assert!(events.next().await.is_none());
+}
+
+/// A reload that keeps a stream's key but takes a role from it ends the
+/// stream too: it was let in by a role its key no longer holds. One that
+/// gives the key a role more keeps it.
+#[tokio::test]
+async fn a_reload_that_takes_a_role_from_its_key_ends_the_stream() {
+    let s = Setup::new("").await;
+    let token = "mcpdef_key_listening";
+    let key = |roles: &[&str]| IssuedKey {
+        name: "watcher".into(),
+        digest: key_digest(token),
+        roles: roles.iter().map(|role| role.to_string()).collect(),
+    };
+    s.gw.set_keys(vec![key(&["a", "b"])]);
+    let (url, _serving) = serve(&s.gw, Some(AuthState::keys())).await;
+    let msg = listen(4, json!({ "toolsListChanged": true }));
+    let mut events = Events::open_with(&url, &msg, Some(token)).await;
+    events.told().await;
+    s.gw.set_keys(vec![key(&["a", "b", "c"])]);
+    s.up.add("fresh");
+    s.up.say(method::TOOLS_LIST_CHANGED);
+    let told = events.told().await;
+    assert!(is_change(&told, method::TOOLS_LIST_CHANGED, 4), "{told:?}");
+    s.gw.set_keys(vec![key(&["a", "c"])]);
+    assert_eq!(events.told().await, completion(4));
+    assert!(events.next().await.is_none());
+}
+
+/// A listen let in by a role a reload took from its key before its stream
+/// could open opens none, as one whose key it took away does not.
+#[tokio::test]
+async fn a_key_that_lost_a_role_as_its_listen_comes_opens_no_stream() {
+    let s = Setup::new("").await;
+    let token = "mcpdef_key_narrowed";
+    s.gw.set_keys(vec![IssuedKey {
+        name: "watcher".into(),
+        digest: key_digest(token),
+        roles: vec!["a".into()],
+    }]);
+    let caller = Caller {
+        key: Some(key_digest(token)),
+        principal: Some(Principal {
+            subject: "watcher".into(),
+            scopes: vec![],
+            roles: vec!["a".into(), "b".into()],
+            client_id: None,
+            issuer: "mcpdef".into(),
+        }),
+        ..Caller::default()
+    };
+    let msg = listen(4, json!({ "toolsListChanged": true }));
+    let refused = s.gw.listen(Id::Num(4), &msg, &caller).await.err();
+    let refused = refused.expect("refused");
+    assert_eq!(refused.error.unwrap()["code"], -32000);
+    assert_eq!(s.gw.listening(), 0);
+    let records = read_all(s.dir.path().join("audit.log")).unwrap();
+    let refused = records.last().expect("the refusal is recorded");
+    assert_eq!(
+        (refused.decision.as_str(), refused.rule.as_deref()),
+        ("deny", Some("key-revoked"))
+    );
 }
 
 #[tokio::test]

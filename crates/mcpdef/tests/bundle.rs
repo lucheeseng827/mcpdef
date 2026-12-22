@@ -77,8 +77,15 @@ impl Node {
         std::fs::read_to_string(self.path("mcpdef.toml")).ok()
     }
 
+    /// What the ledger recorded: its records after the first, which says
+    /// its format.
     fn records(&self) -> Vec<Record> {
-        mcpdef_audit::read_all(self.path("audit/audit.log")).unwrap()
+        let mut all = mcpdef_audit::read_all(self.path("audit/audit.log")).unwrap();
+        if let Some(first) = all.first() {
+            assert_eq!(first.kind.as_deref(), Some(mcpdef_audit::LEDGER_KIND));
+            all.remove(0);
+        }
+        all
     }
 }
 

@@ -27,7 +27,7 @@ impl Setup {
         let dir = tempfile::tempdir().unwrap();
         let mock = env!("CARGO_BIN_EXE_mock_mcp_server");
         let config = format!(
-            "[gateway]\naudit = {audit:?}\n\n\
+            "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n\n\
              [[server]]\nid = \"mock\"\ntransport = \"stdio\"\ncommand = [{mock:?}]\n\
              tools = [\"echo\"]\n\n{rules}",
             audit = dir.path().join("audit.log").display().to_string(),

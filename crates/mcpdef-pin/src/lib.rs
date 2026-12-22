@@ -26,6 +26,15 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// The format of the pin stores this release writes, and the newest it reads.
+/// A store says it as its top-level `format`, first in the file. One that
+/// says none, as 0.6.0's and those before, is format 1. So no server's id is
+/// `format`.
+pub const PIN_FORMAT: u64 = 1;
+
+/// The top-level key a pin store says its format under.
+pub const FORMAT_KEY: &str = "format";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PinError {
     #[error("io: {0}")]
@@ -34,6 +43,23 @@ pub enum PinError {
     Parse(#[from] toml::de::Error),
     #[error("serializing pin store: {0}")]
     Serialize(#[from] toml::ser::Error),
+    /// A store of a format newer than this release reads: a later release
+    /// wrote it. Nothing is read from it.
+    #[error(
+        "the pin store is format {found}, and this MCPdef reads pin stores up to format \
+         {PIN_FORMAT}: a later release wrote it"
+    )]
+    NewerFormat { found: u64 },
+    /// A store whose `format` is not a format's number.
+    #[error("the pin store's `format` is {0}, which is no format's number")]
+    BadFormat(String),
+    /// A store, from before stores said their format, that holds pins for a
+    /// server whose id is `format`; or one that would.
+    #[error(
+        "the pin store holds pins for a server named `{FORMAT_KEY}`, the name it says its \
+         format under: rename that server, in the config and in the store"
+    )]
+    FormatServer,
 }
 
 /// The governed fields of a tool definition — the ones a rug-pull would change.
@@ -187,10 +213,10 @@ impl Pin {
     }
 }
 
-/// The persistent pin store: `server → tool → pin`. `BTreeMap` keeps the file
-/// deterministic (sorted) so it diffs cleanly in version control.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(transparent)]
+/// The persistent pin store: `server → tool → pin`, after the store's
+/// `format`. `BTreeMap` keeps the file deterministic (sorted) so it diffs
+/// cleanly in version control.
+#[derive(Debug, Clone, Default)]
 pub struct PinStore {
     servers: BTreeMap<String, BTreeMap<String, Pin>>,
 }
@@ -200,10 +226,37 @@ impl PinStore {
     /// gateway has nothing pinned yet).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, PinError> {
         match std::fs::read_to_string(path.as_ref()) {
-            Ok(text) => Ok(toml::from_str(&text)?),
+            Ok(text) => Self::read(&text),
             Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PinStore::default()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The store `text` holds. Its format is read first: a store of a newer
+    /// one is refused by it, whatever else it holds.
+    pub fn read(text: &str) -> Result<Self, PinError> {
+        let mut table: toml::Table = toml::from_str(text)?;
+        match table.remove(FORMAT_KEY) {
+            None => {}
+            Some(toml::Value::Integer(n)) if (1..=PIN_FORMAT as i64).contains(&n) => {}
+            Some(toml::Value::Integer(n)) if n > PIN_FORMAT as i64 => {
+                return Err(PinError::NewerFormat { found: n as u64 });
+            }
+            Some(toml::Value::Table(_)) => return Err(PinError::FormatServer),
+            Some(other) => return Err(PinError::BadFormat(other.to_string())),
+        }
+        let servers = toml::Value::Table(table).try_into()?;
+        Ok(PinStore { servers })
+    }
+
+    /// The store as its file holds it: its format first, then each server's
+    /// pins.
+    pub fn to_toml(&self) -> Result<String, PinError> {
+        if self.servers.contains_key(FORMAT_KEY) {
+            return Err(PinError::FormatServer);
+        }
+        let pins = toml::to_string_pretty(&self.servers)?;
+        Ok(format!("{FORMAT_KEY} = {PIN_FORMAT}\n\n{pins}"))
     }
 
     /// Write the store to `path` (creating parent dirs) **atomically**: the TOML
@@ -219,7 +272,7 @@ impl PinStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let body = toml::to_string_pretty(self)?;
+        let body = self.to_toml()?;
         // Temp file in the SAME directory as the target (rename across
         // filesystems isn't atomic). Include the pid to avoid clobbering a
         // concurrent writer's temp.
@@ -421,6 +474,59 @@ mod tests {
         assert!(PinStore::load(dir.path().join("absent.toml"))
             .unwrap()
             .is_empty());
+    }
+
+    /// A store says its format first. One that says none, as 0.6.0 wrote
+    /// them, is format 1; one a later release wrote is refused by its
+    /// format, whatever else it holds, and one of no format by what it says.
+    #[test]
+    fn a_store_says_its_format_and_a_newer_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.toml");
+        let mut store = PinStore::default();
+        store.record("github", "list_issues", "a1f3");
+        store.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("format = 1\n\n[github]\n"), "{text}");
+
+        let older = text.replace("format = 1\n\n", "");
+        assert_ne!(older, text);
+        std::fs::write(&path, &older).unwrap();
+        let loaded = PinStore::load(&path).unwrap();
+        assert_eq!(loaded.pinned_hash("github", "list_issues"), Some("a1f3"));
+
+        let newer = text.replace("format = 1\n", "format = 2\nheld = true\n");
+        std::fs::write(&path, &newer).unwrap();
+        let err = PinStore::load(&path).unwrap_err();
+        assert!(matches!(err, PinError::NewerFormat { found: 2 }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "the pin store is format 2, and this MCPdef reads pin stores up to format 1: a \
+             later release wrote it"
+        );
+        for bad in ["0", "-1", "\"1\"", "1.5"] {
+            let none = text.replace("format = 1", &format!("format = {bad}"));
+            std::fs::write(&path, none).unwrap();
+            let err = PinStore::load(&path).unwrap_err();
+            assert!(matches!(err, PinError::BadFormat(_)), "{bad}: {err:?}");
+        }
+    }
+
+    /// A store from before stores said their format could hold pins for a
+    /// server named `format`: it is refused, saying what to rename, and no
+    /// store is written that holds one.
+    #[test]
+    fn a_server_named_format_is_refused_by_name() {
+        let old = "[format]\nlist_issues = \"a1f3\"\n";
+        assert!(matches!(PinStore::read(old), Err(PinError::FormatServer)));
+        let mut store = PinStore::default();
+        store.record(FORMAT_KEY, "list_issues", "a1f3");
+        let err = store.to_toml().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the pin store holds pins for a server named `format`, the name it says its format \
+             under: rename that server, in the config and in the store"
+        );
     }
 
     #[test]

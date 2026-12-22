@@ -94,6 +94,9 @@ impl Bridge {
         }
 
         let mut gateway = toml::Table::new();
+        // The remote end's names, as it lists them: it is the one server
+        // here, and a prefix would only put `remote__` before each.
+        gateway.insert("tool_namespace".into(), "off".into());
         gateway.insert("audit".into(), path_value(&self.audit, "--audit")?);
         gateway.insert(
             "state_dir".into(),
@@ -161,6 +164,7 @@ fn file_ref(path: &Path, flag: &str) -> Result<toml::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ToolNamespace;
 
     fn bridge() -> Bridge {
         Bridge {
@@ -198,6 +202,15 @@ mod tests {
         assert_eq!(s.resources, all, "resources");
         assert_eq!(s.resource_templates, all, "resource_templates");
         assert_eq!(s.prompts, all, "prompts");
+    }
+
+    /// Its tools keep the remote end's names: a prefix would put the one
+    /// server's id before each, whatever the remote end lists.
+    #[test]
+    fn the_remote_ends_names_are_listed_as_it_lists_them() {
+        let cfg = bridge().config().unwrap();
+        assert_eq!(cfg.gateway.tool_namespace, ToolNamespace::Off);
+        assert_eq!(cfg.tool_prefixes(), None);
     }
 
     /// The key and the token are file references: no secret is written into

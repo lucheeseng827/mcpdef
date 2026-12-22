@@ -60,6 +60,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The format of bundle this release writes and reads: its `mcpdef_bundle`.
+/// A newer one is refused by it.
 pub const FORMAT: u64 = 1;
 
 /// What the `kid` of a key `mcpdef bundle key` makes starts with.
@@ -70,6 +71,11 @@ pub const MAX_REVISION: u64 = (1 << 53) - 1;
 
 /// The file in `state_dir` that holds a node's floor.
 pub const FLOOR_FILE: &str = "bundle.json";
+
+/// The format of the floors this release writes, and the newest it reads. A
+/// floor says it as its `format`, first; one that says none, as 0.6.0's and
+/// those before, is format 1.
+pub const FLOOR_FORMAT: u64 = 1;
 
 /// A bundle as its file holds it, before its signature is checked. A
 /// member it does not have, or one named twice, is refused as it is read.
@@ -196,17 +202,29 @@ pub fn sign(config: &str, revision: u64, issued_at: &str, key: &SigningKey) -> R
 /// The bundle `text` holds, if a key in `keys` signed it as it is.
 pub fn open(text: &str, keys: &Keys) -> Result<Bundle, Refused> {
     let unverified = |why: String| Refused::Unverified(why);
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(doc)) if !doc.contains_key("signature") => {
-            return Err(unverified("it is not signed: it has no `signature`".into()))
-        }
-        Ok(Value::Object(_)) => {}
+    let doc = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(doc)) => doc,
         Ok(_) => {
             return Err(unverified(
                 "it is not a bundle: a bundle is a JSON object".into(),
             ))
         }
         Err(e) => return Err(unverified(format!("it is not a bundle: {e}"))),
+    };
+    // Its format first: one newer than this release reads is refused by it,
+    // whatever else it holds, and however it is signed.
+    if let Some(found) = doc
+        .get("mcpdef_bundle")
+        .and_then(Value::as_u64)
+        .filter(|&found| found > FORMAT)
+    {
+        return Err(unverified(format!(
+            "it is a bundle of format {found}, and this MCPdef reads bundles up to format \
+             {FORMAT}: a later release signed it"
+        )));
+    }
+    if !doc.contains_key("signature") {
+        return Err(unverified("it is not signed: it has no `signature`".into()));
     }
     // Read again, typed, so that a member named twice is refused rather than
     // taken at its last: what is signed is then all there is.
@@ -282,7 +300,8 @@ impl Floor {
     }
 
     /// The floor kept in `state_dir`, `None` when there is none. One that is
-    /// there and does not read is an error, never no floor.
+    /// there and does not read is an error, never no floor; so is one of a
+    /// format newer than this release reads, which is refused by it.
     pub fn read(state_dir: &Path) -> Result<Option<Floor>> {
         let path = state_dir.join(FLOOR_FILE);
         let text = match std::fs::read_to_string(&path) {
@@ -290,19 +309,72 @@ impl Floor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        serde_json::from_str(&text).map(Some).with_context(|| {
+        let not_a_floor = || {
             format!(
                 "{} is not a bundle floor: fix it, or remove it to let any revision in",
                 path.display()
             )
-        })
+        };
+        let floor: Value = serde_json::from_str(&text).with_context(not_a_floor)?;
+        // Its format first, whatever else it holds.
+        match floor.get("format") {
+            None => {}
+            Some(format) => match format.as_u64() {
+                Some(n) if (1..=FLOOR_FORMAT).contains(&n) => {}
+                Some(n) if n > FLOOR_FORMAT => bail!(
+                    "{} is format {n}, and this MCPdef reads bundle floors up to format \
+                     {FLOOR_FORMAT}: a later release wrote it",
+                    path.display()
+                ),
+                _ => bail!(
+                    "{}'s `format` is {format}, which is no format's number",
+                    path.display()
+                ),
+            },
+        }
+        // Then the floor, read from its text, where a member named twice is
+        // refused rather than taken at its last.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Kept {
+            #[serde(default, rename = "format")]
+            _format: Option<serde::de::IgnoredAny>,
+            revision: u64,
+            config: String,
+            kid: String,
+            applied_at: String,
+        }
+        let Kept {
+            _format,
+            revision,
+            config,
+            kid,
+            applied_at,
+        } = serde_json::from_str(&text).with_context(not_a_floor)?;
+        Ok(Some(Floor {
+            revision,
+            config,
+            kid,
+            applied_at,
+        }))
     }
 
-    /// Keep this floor in `state_dir`, in place of the one there.
+    /// Keep this floor in `state_dir`, in place of the one there: its format
+    /// first.
     pub fn write(&self, state_dir: &Path) -> Result<()> {
+        #[derive(Serialize)]
+        struct Written<'a> {
+            format: u64,
+            #[serde(flatten)]
+            floor: &'a Floor,
+        }
         std::fs::create_dir_all(state_dir)
             .with_context(|| format!("creating {}", state_dir.display()))?;
-        let text = format!("{}\n", serde_json::to_string_pretty(self)?);
+        let written = Written {
+            format: FLOOR_FORMAT,
+            floor: self,
+        };
+        let text = format!("{}\n", serde_json::to_string_pretty(&written)?);
         let path = state_dir.join(FLOOR_FILE);
         replace(&path, &text, &path)
     }
@@ -848,6 +920,37 @@ mod tests {
         assert!(open("[gateway]\n", &keys).is_err());
     }
 
+    /// A bundle of a format newer than this release reads is refused by its
+    /// format, whatever else it holds and however it is signed; one of no
+    /// format, by what it says.
+    #[test]
+    fn a_bundle_of_a_newer_format_is_refused_by_it() {
+        let key = new_key();
+        let keys = trusting(&key);
+        let text = sign(CONFIG, 7, "2026-10-27T16:30:00.000Z", &key).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let mut newer = doc.clone();
+        newer["mcpdef_bundle"] = json!(2);
+        newer["not_before"] = json!("2027-01-01T00:00:00Z");
+        newer.as_object_mut().unwrap().remove("signature");
+        let refused = open(&newer.to_string(), &keys).unwrap_err();
+        assert_eq!(refused.rule(), "bundle-unverified");
+        assert_eq!(
+            refused.to_string(),
+            "it is a bundle of format 2, and this MCPdef reads bundles up to format 1: a later \
+             release signed it"
+        );
+        let mut none = doc;
+        none["mcpdef_bundle"] = json!(0);
+        let refused = open(&none.to_string(), &keys).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .ends_with("it is not a bundle of format 1: its `mcpdef_bundle` is 0"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn a_revision_goes_up_and_the_same_bundle_again_is_nothing() {
         let key = new_key();
@@ -1043,5 +1146,63 @@ mod tests {
         assert_eq!(Floor::read(dir.path()).unwrap(), Some(floor));
         std::fs::write(dir.path().join(FLOOR_FILE), "{").unwrap();
         assert!(Floor::read(dir.path()).is_err());
+    }
+
+    /// A floor says its format first. One that says none, as 0.6.0 wrote
+    /// them, is format 1; one a later release wrote is refused by its
+    /// format, whatever else it holds, and one of no format by what it says.
+    #[test]
+    fn a_floor_says_its_format_and_a_newer_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let floor = Floor {
+            revision: 3,
+            config: "sha256:00".into(),
+            kid: "mcpdef:bundle:x".into(),
+            applied_at: "2026-10-27T16:31:00.000Z".into(),
+        };
+        floor.write(dir.path()).unwrap();
+        let path = dir.path().join(FLOOR_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("{\n  \"format\": 1,\n  \"revision\": 3,\n"),
+            "{text}"
+        );
+
+        let older = text.replace("  \"format\": 1,\n", "");
+        assert_ne!(older, text);
+        std::fs::write(&path, &older).unwrap();
+        assert_eq!(Floor::read(dir.path()).unwrap(), Some(floor));
+
+        let newer = text.replace("\"format\": 1,", "\"format\": 2,\n  \"held_by\": [],");
+        std::fs::write(&path, &newer).unwrap();
+        assert_eq!(
+            format!("{:#}", Floor::read(dir.path()).unwrap_err()),
+            format!(
+                "{} is format 2, and this MCPdef reads bundle floors up to format 1: a later \
+                 release wrote it",
+                path.display()
+            )
+        );
+        for bad in ["0", "\"1\"", "1.5", "null"] {
+            let none = text.replace("\"format\": 1,", &format!("\"format\": {bad},"));
+            std::fs::write(&path, &none).unwrap();
+            let err = format!("{:#}", Floor::read(dir.path()).unwrap_err());
+            assert!(err.ends_with("which is no format's number"), "{bad}: {err}");
+        }
+        // A member named twice is refused, not taken at its last: a floor
+        // that would let an older revision in.
+        for twice in [
+            text.replacen(
+                "\"revision\": 3,",
+                "\"revision\": 9,\n  \"revision\": 3,",
+                1,
+            ),
+            text.replacen("\"format\": 1,", "\"format\": 1,\n  \"format\": 1,", 1),
+        ] {
+            assert_ne!(twice, text);
+            std::fs::write(&path, &twice).unwrap();
+            let err = format!("{:#}", Floor::read(dir.path()).unwrap_err());
+            assert!(err.contains("duplicate field"), "{err}");
+        }
     }
 }

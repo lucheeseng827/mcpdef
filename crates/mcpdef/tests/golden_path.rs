@@ -111,12 +111,19 @@ async fn golden_path_allow_deny_list_filtering_and_audit_chain() {
     assert!(report.ok(), "audit chain must verify: {report:?}");
 
     let content = std::fs::read_to_string(&audit_path).unwrap();
+    // After the record that says the ledger's format.
     let recs: Vec<Record> = content
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(recs.len(), 2, "two governed tools/call expected");
+    assert_eq!(
+        recs.len(),
+        3,
+        "the format and two governed tools/call expected"
+    );
+    assert_eq!(recs[0].kind.as_deref(), Some(mcpdef_audit::LEDGER_KIND));
+    let recs = &recs[1..];
 
     assert_eq!(recs[0].decision, "allow");
     assert_eq!(recs[0].tool.as_deref(), Some("echo"));

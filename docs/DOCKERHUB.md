@@ -14,26 +14,7 @@ guards egress (SSRF/cloud-metadata block + DNS pinning), pins tool definitions t
 only — a separate LLM gateway owns model traffic; `mcpdef` never sits between an
 agent and a model provider.
 
-```
-   CALLERS                 MCPDEF                     GOVERNANCE          UPSTREAMS
-   (agents / clients)      (this image)               (per tools/call)    (MCP servers it fronts)
-
- ┌──────────────┐
- │ Coding agent │  stdio (child proc) ───────┐
- │ / IDE        │                            │
- └──────────────┘                            │
- ┌──────────────┐                            │      ┌─────────────┐    ┌──────────────────┐
- │ App / service│  Streamable HTTP ──────────┼────▶ │ allowlist   │    │ stdio server     │
- │ (MCP client) │                            │      │ RBAC · pins │───▶│ HTTP + SSE server│
- └──────────────┘                            │      │ egress guard│    │ WASM sandbox     │
- ┌──────────────┐        ┌───────────────┐   │      └─────────────┘    │ (in-proc         │
- │ Automation / │  ────▶ │    mcpdef     │ ◀─┘             │           │  Wasmtime)       │
- │ CI · scripts │        │ govern · mux  │                 ▼           └──────────────────┘
- └──────────────┘        └───────┬───────┘        deny → MCP tool-execution error (audited)
-                                 │
-                                 └──▶ every tools/call appended to a tamper-evident, hash-linked
-                                      ledger (SIEM-exportable: OCSF / CEF / syslog / OTLP)
-```
+![mcpdef sits between agents and MCP servers: every tools/call passes its policy checks before reaching an upstream server, denied calls return an audited error, and every call is written to a hash-linked ledger.](https://mancube.net/assets/dockerhub/mcpdef.svg)
 
 - **Upstream** — the agents and MCP clients that call tools: a coding agent/IDE
   over stdio, an app or service over Streamable HTTP, a CI job or script. `mcpdef`
@@ -52,8 +33,8 @@ agent and a model provider.
 - `vX.Y.Z` — a specific release (multi-arch: `linux/amd64`, `linux/arm64`).
 - `latest` — the newest GA release.
 
-Images are **distroless** (`gcr.io/distroless/static-debian12:nonroot`), **cosign-signed**
-(keyless), and carry **SLSA build provenance**.
+Images are **distroless** (`gcr.io/distroless/static-debian12:nonroot`), and
+carry signed **SLSA build provenance**.
 
 ## Run
 
@@ -78,11 +59,17 @@ mkdir -p mcpdef-audit && sudo chown 65532:65532 mcpdef-audit
 
 ## Verify the image
 
+With cosign 3 or later, check the signed build provenance, which says that this repository's
+release workflow built the image:
+
 ```bash
-cosign verify mancube/mcpdef:latest \
+cosign verify-attestation --type slsaprovenance1 mancube/mcpdef:latest \
   --certificate-identity-regexp '^https://github\.com/lucheeseng827/mcpdef/\.github/workflows/release\.yml@refs/tags/v.+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
+
+Plain `cosign verify` is for releases after 0.6.0: earlier ones answer `no signatures found`, or
+`no matching signatures exist`.
 
 ## Links
 

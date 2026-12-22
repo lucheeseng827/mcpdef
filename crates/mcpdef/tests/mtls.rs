@@ -102,7 +102,7 @@ struct Gateway {
 /// The config of a gateway over the mock, its files under `dir`.
 fn config_text(dir: &Path, client_auth: &str, rest: &str) -> String {
     format!(
-        "[gateway]\naudit = {audit:?}\nstate_dir = {state:?}\n\n\
+        "[gateway]\naudit = {audit:?}\nstate_dir = {state:?}\ntool_namespace = \"off\"\n\n\
          [gateway.tls]\nmode = \"files\"\ncert = {cert:?}\nkey = {{ file = {key:?} }}\n\n\
          [gateway.tls.client_auth]\n{client_auth}\n\n\
          [[server]]\nid = \"mock\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}]\n\
@@ -913,7 +913,7 @@ async fn the_admin_listener_reads_no_forwarded_certificate() {
 /// after its `[[server]]`.
 fn proxied_config_text(dir: &Path, client_auth: &str, proxy: &str, rest: &str) -> String {
     format!(
-        "[gateway]\naudit = {audit:?}\nstate_dir = {state:?}\n\n\
+        "[gateway]\naudit = {audit:?}\nstate_dir = {state:?}\ntool_namespace = \"off\"\n\n\
          [gateway.tls.client_auth]\n{client_auth}\n\n\
          [gateway.trusted_proxy]\n{proxy}\n\n\
          [[server]]\nid = \"mock\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}]\n\

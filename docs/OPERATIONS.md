@@ -25,7 +25,7 @@ MCPdef is one binary + one TOML file. No database, no sidecars.
   certificate in files or one a local CA of MCPdef's own issues: see
   [Serving HTTPS](#serving-https).
 - **Readiness signal:** one stderr line —
-  `mcpdef 0.6.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878`
+  `mcpdef 0.7.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878`
   (plus `· ⚠ N down, retrying: '<id>', …`, `· profile <p>`,
   `· ⚠ N rug-pulled tool(s) denied`, `· oauth on · N role(s)` when applicable;
   `mtls on`, `keys on`, or the methods joined by `or` or `and`
@@ -51,6 +51,21 @@ MCPdef is one binary + one TOML file. No database, no sidecars.
     values, `cancelled` and `input-required`, and record each
     `subscriptions/listen`, in the same format, so 0.5.0 still verifies a
     ledger 0.6.0 wrote, and either can go on writing it after the other.
+  - **0.7.0 says each file's format, and going back to 0.6.0 takes that
+    out of two of them.** A ledger 0.7.0 begins says its format in its first
+    record, which 0.6.0 passes over: 0.6.0 verifies, reads and appends to such
+    a ledger, the `instance` a per-caller server's records carry included. A
+    ledger begun before 0.7.0 goes on without one. Once 0.7.0 writes the pin
+    store, its first line is `format = 1`, and 0.6.0 does not load the store:
+    take that line out. Once 0.7.0 raises the bundle floor,
+    `<state_dir>/bundle.json` says `"format": 1`, and 0.6.0 refuses the floor:
+    take out the `format` line and keep the rest, rather than removing the
+    floor, which would let a bundle of any revision in. `revoked.json` says its
+    format too, and 0.6.0 reads it, leaving the line out when it writes it
+    again. No server's id may be `format`, the name the pin store says its
+    format under: rename one that is, in the config and in the pin store,
+    before upgrading. [STABILITY.md § Formats](./STABILITY.md#formats) lists
+    each file's format.
   - **The pin store goes one way:** from 0.5.0, each pin it writes keeps the
     definition beside its hash, as a table, and a release before 0.5.0 reads a
     hash alone, so it does not load the store. To go back to one, put back
@@ -62,12 +77,12 @@ MCPdef is one binary + one TOML file. No database, no sidecars.
 
 | File | Config key | Format | Loss impact |
 |---|---|---|---|
-| Audit ledger | `[gateway] audit` (default `./mcpdef-audit/audit.log`) | JSONL hash chain (append-only) | Your tamper-evident record of every governed call. Back up continuously (it is the compliance artifact). Snapshot-friendly: append-only, safe to copy live. |
-| Pin store | `[gateway] pins` (optional) | TOML, `server → tool →` the sha256 and the definition approved | Your approved tool-definition baseline. Losing it means every tool re-pins on next start (trust-on-first-use) — a rug-pull window. Keep it in version control; it is deterministic and diff-clean by design. |
+| Audit ledger | `[gateway] audit` (default `./mcpdef-audit/audit.log`) | JSONL hash chain (append-only), its format said by its first record | Your tamper-evident record of every governed call. Back up continuously (it is the compliance artifact). Snapshot-friendly: append-only, safe to copy live. |
+| Pin store | `[gateway] pins` (optional) | TOML: its `format`, then `server → tool →` the sha256 and the definition approved | Your approved tool-definition baseline. Losing it means every tool re-pins on next start (trust-on-first-use) — a rug-pull window. Keep it in version control; it is deterministic and diff-clean by design. |
 | Config + JWKS | `mcpdef.toml`, `[gateway.auth] jwks` file | TOML / JSON | The policy itself. Version-control both. |
-| Bundle floor | `<state_dir>/bundle.json`, with `mcpdef bundle apply` | JSON: the last revision applied | Lost, the node takes a signed bundle of any revision again, an older one among them. Back it up with the rest of the state. |
+| Bundle floor | `<state_dir>/bundle.json`, with `mcpdef bundle apply` | JSON: its `format`, and the last revision applied | Lost, the node takes a signed bundle of any revision again, an older one among them. Back it up with the rest of the state. |
 | Bundle beside the config | `<config>.bundle`, as `mcpdef.toml.bundle`, with `mcpdef bundle apply` | JSON: the bundle applied, byte for byte | With `--bundle-trust`, the gateway runs the config only as it holds it. Lost, the gateway refuses a reload, and does not start, until the bundle is applied again. Keep it with the config. |
-| Local CA | `[gateway] state_dir` (default `./mcpdef-state`), `tls/` | PEM: `ca.crt`, `ca.key`, `tls.crt`, `tls.key` | With `[gateway.tls] mode = "self-signed"`: the CA every client was told to trust. Lost, the gateway makes a new one at its next start, and every client has to trust that instead. Back up `ca.crt` and `ca.key` as you would any key: `ca.key` can issue certificates for the listener's names. `tls.crt` and `tls.key` are issued again at will. |
+| Local CA | `[gateway] state_dir` (default `./mcpdef-state`), `tls/` | PEM: `ca.crt`, `ca.key`, `tls.crt`, `tls.key`, and the CRL `ca.crl`; JSON: what is revoked, `revoked.json`, which says its `format` | With `[gateway.tls] mode = "self-signed"`: the CA every client was told to trust. Lost, the gateway makes a new one at its next start, and every client has to trust that instead. Back up `ca.crt` and `ca.key` as you would any key: `ca.key` can issue certificates for the listener's names. `tls.crt` and `tls.key` are issued again at will. |
 | Session key | `[gateway] state_dir`, `session.key`, unless `[gateway.admin.session] key` is set | 32 bytes, `0600` | Seals the console's sessions. Lost, the gateway makes a new one, and everyone signed in signs in again; nothing else is lost. Replicas behind one `public_url` need the same key: set `[gateway.admin.session] key` for them, rather than each making its own. |
 
 `[server.env]` values (brokered upstream credentials) are best read from a
@@ -90,7 +105,7 @@ Routine (proves internal consistency — any edit/delete of an interior record):
 
 ```sh
 $ mcpdef audit verify --config mcpdef.toml
-chain OK · 2 record(s) · head=25efafd3189176952f679b50ea5aee711188aaf04b4b9aa345d9068c8ff88e59
+chain OK · 3 record(s) · head=a4bb1a2fc64a4354ae7d751ea97d6403fef2be6451d1f0c34950249baa9b25e0
 ```
 
 Exit is non-zero on a break, printing `chain BROKEN at seq=<n>`.
@@ -234,6 +249,13 @@ puts it:
 PreToolUse:mcp__github__delete_repo hook error: MCPdef denied (not-on-allowlist): tool 'delete_repo' is not on the allowlist for 'github'
 ```
 
+- **Which tool:** the one the client names, `mcp__<server>__<tool>`: the
+  `[[server]]` whose `id`, with each character other than a letter, a digit,
+  `_` and `-` written as `_`, is the longest that fits, and that server's own
+  name for the tool. `[gateway] tool_namespace` changes nothing here: MCPdef
+  lists no tools in hook mode. So what a gateway would list, a name two
+  servers offer or one too long, is no finding of the hook's, even under
+  `strict`.
 - **What it judges:** what a gateway would, of what a hook sees:
   - the server's allowlist and deny list, and the active profile;
   - the policy rules, over the arguments the client is about to send.
@@ -377,8 +399,13 @@ tools = ["list_*", "get_*"]
 
 ```text
 $ mcpdef filter --config mcpdef.toml
-mcpdef 0.6.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
+mcpdef 0.7.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
 ```
+
+A request names its tool as the server the proxy routes it to does, whatever
+`[gateway] tool_namespace` says: MCPdef lists no tools in filter mode. So what
+a gateway would list, a name two servers offer or one too long, is no finding
+of the filter's, even under `strict`.
 
 The filter reads its config once, as it starts: a new config takes a
 restart. With `--bundle-trust <keys>`, it starts only from a config the signed
@@ -564,6 +591,7 @@ $ jq -Rs '{sql: .}' run.sql | curl -s http://127.0.0.1:4318/v1/sql -H "Authoriza
   | `mcpdef.seq` | the record's number in the ledger |
   | `mcpdef.tool_digest` | with a pin store, the pinned digest of the tool's definition: which definition the call ran against |
   | `mcpdef.actor`, `mcpdef.transforms` | when the record has them |
+  | `mcpdef.instance` | on a request a per-caller server served, which of its instances |
 
   The resource is `service.name`, `mcpdef` unless `service_name` says
   otherwise, and `service.version`. A span holds no arguments, no result and
@@ -645,6 +673,109 @@ startup takes about as long as the slowest.
   opened with `subscriptions/listen`, a 2025-11-25 stdio client with
   `notifications/tools/list_changed`, and a 2025-11-25 HTTP client on its
   next `tools/list`.
+
+## An upstream for each caller
+
+A server that keeps state for whoever calls it, a browser with its pages and
+its sign-ins, a shell with its working directory, keeps one caller's state for
+the next unless each has a server of its own. `isolation = "per-caller"` gives
+each caller an instance of the server: for a stdio server, a process of its
+own; for an HTTP server, a session of its own on it.
+
+```toml
+[[server]]
+id = "browser"
+transport = "stdio"
+command = ["./browser-server", "--stdio"]
+isolation = "per-caller"
+max_instances = 16   # the default: a caller past it is refused
+idle_ms = 600000     # the default, ten minutes: an instance idle that long is stopped
+```
+
+- **Who a caller is**: the subject of the token it came with, at the issuer
+  that minted it, so another issuer's `alice` is another caller; a client
+  key's name (`[[key]]`) is one, at the gateway. Else the identity of its
+  client certificate. A request that carries both is its token's, as its
+  record's `agent` is.
+- **A request no credential names is refused** such a server, as
+  `no-caller`: there is no one to keep it apart from. A stdio client is named
+  by none, and neither is a caller of a listener that takes no token and no
+  certificate, of which `validate` warns.
+- **An instance opens on its caller's first request that needs it**: a tool
+  call, a resource read, a prompt, a completion, or a list of resources or of
+  prompts, which are its own instance's. For a stdio server, it is a process of
+  its own, started with the server's command and its `[server.env]`. For a
+  Streamable HTTP server, it is a session of its own, opened with the server's
+  `[server.auth]` credentials and TLS profile; over the 2024-11-05 bridge, a
+  stream of its own. Either way it opens as the server's own connection does:
+  the handshake, then its tools. Each later request of that caller's goes to
+  it, and no other caller's does.
+- **Over HTTP, callers are kept apart as far as the server keeps each
+  session's state apart.** An instance the server gives no session (a
+  2026-07-28 server gives none, and `validate` refuses `spec = "2026-07-28"`
+  on a per-caller HTTP server) would hold nothing of its own: the request that
+  would open it is refused, as `no-session`, and recorded so. A server that
+  keys its state on the credentials it is sent, the same for every caller's
+  session, keeps nothing apart either, and MCPdef cannot tell: give such a
+  server a process per caller, over stdio, instead.
+- **At most `max_instances`** (16 unless it says otherwise) are kept at once,
+  open or opening. A request of a caller with none, past that, is refused as
+  `max-instances`, and recorded so; a caller with one is served as before. One
+  that fails to open holds no place. A caller is refused even while another
+  caller's instance is idle: none is stopped to make room, so a caller loses
+  what its instance holds only to its own idleness. An instance a restart or
+  a reload lets go is no longer counted while it serves the requests it
+  already carries, so for that while more may run than `max_instances`.
+- **An instance that serves no request for `idle_ms`** (ten minutes unless it
+  says otherwise) is stopped, and recorded so: `kind = "upstream"`, `method =
+  "stop"`, `rule = "idle"`, under its caller. A request it serves, however
+  long, keeps it from being idle until it is done. Its caller's next request
+  opens another. `idle_ms = 0` stops none for being idle.
+- **An HTTP instance's session is ended** once the gateway lets it go, stopped,
+  forgotten or its server reloaded, and the requests it carried are done: a
+  `DELETE` under the session, as a client that no longer needs one sends. A
+  stdio instance's process is closed then. The session of the server's own
+  connection is not ended.
+- **The server's own connection lists its tools**, as a shared server's does:
+  `tools/list` shows them, and they are pinned, scanned and routed from it. It
+  is sent no caller's request, so it holds no caller's state. A listen stream
+  hears of a change to the server's lists from it, not from a caller's
+  instance, and holds no subscription to one of the server's resources, which
+  are its callers' instances': a listen's `resourceSubscriptions` honours none
+  of them, and resource subscriptions are offered for shared servers alone.
+- **What an instance asks its client**, an elicitation say, for no call that
+  can carry it to its caller, is judged under `[gateway] input_capabilities`
+  as what the server's own connection asks is, recorded under its caller and
+  the instance, and refused: no other client is asked it, a client on stdio
+  included.
+- **The ledger names the instance**: each record of a request it served has
+  `instance`, the number the gateway gave its connection, the same on each
+  record of it while the gateway runs. Its opening, its going down and its
+  being stopped for being idle are records of their own, `kind = "upstream"`,
+  `method` = `up`, `down` or `stop`, with its caller as their `agent`.
+- **How many it keeps**: `/api/v1/servers` gives a per-caller server's
+  `instances`, `{ open, max, idle_ms }`, and `/metrics` has
+  `mcpdef_upstream_instances{server}` and
+  `mcpdef_upstream_max_instances{server}`.
+- **An instance that goes down is forgotten**: its process exited, say. Its
+  caller's next request opens another, which holds none of what the first
+  did.
+- **A restart forgets every caller's instance**, as the server's own
+  connection is opened again (`POST /api/v1/servers/{id}/restart`, or the
+  console's restart): each caller's next request opens a new one. One serves
+  the requests it already carries, and then stops.
+- **A reload that changes the server**, how it is reached, its isolation or
+  its limits, leaves each caller's instance to the requests it already carries once the
+  server's own connection opens on the new settings, and the caller's next
+  request opens a new one, on them. Until then, each caller's instance serves
+  on the old settings, as a shared server's connection does: a reload whose
+  new settings do not open takes no caller's instance away. One that leaves
+  the server as it was keeps them.
+- **For a stdio or an HTTP server.** `validate` refuses the setting on a
+  `wasm` or `wasm-component` server, whose module runs in MCPdef's own
+  sandbox, and refuses `max_instances` and `idle_ms` on a shared server. Each
+  instance runs until it goes down, is stopped for being idle, a restart or a
+  reload that changes its server forgets it, or the gateway stops.
 
 ## When an upstream's tools change
 
@@ -825,6 +956,163 @@ are about what reaches the agent, not about whether a caller written against
 the old definition still works: a property newly required breaks such a
 caller, and is `risky`, because the tool can do no more than it could.
 
+## Probing a server before fronting it
+
+`mcpdef conform` asks an MCP server what it does, and calls none of its tools.
+Give it the server's endpoint, the command that starts it over stdio, or a
+`[[server]]` of a config, by its id:
+
+```sh
+mcpdef conform https://mcp.example.com/mcp
+mcpdef conform -- ./my-server --stdio
+mcpdef conform --server github --config mcpdef.toml
+```
+
+It opens the server again for each thing it asks: a stdio server is started
+each time and stopped after, and over HTTP each probe is a connection of its
+own. Each session a Streamable HTTP server gives it, it ends with a `DELETE`
+once it is done with it, as a client that no longer needs one is to.
+
+Given a URL, it reaches it as MCPdef reaches an HTTP upstream under the
+default [`[gateway.egress]`](./CONFIG.md#gatewayegress): a host on a private
+network or this machine over HTTP, a public one over HTTPS only, checked
+against the bundled roots, and never a cloud metadata or link-local address.
+It sends no credentials. Given a command, it starts it with its own
+environment.
+
+Given `--server`, it opens that entry of `--config`, `mcpdef.toml` unless
+given, as the gateway opens it:
+
+- a `stdio` server with what its `[server.env]` sets, and none of the
+  variables MCPdef reads secrets from;
+- a `streamable-http` or `sse` server with its `[server.auth]` credentials,
+  and over HTTPS its TLS profile and any `connect_to`, under the config's
+  `[gateway.egress]`. An `sse` server is reached over the 2024-11-05 bridge
+  from the first request, as the gateway reaches it.
+
+Each secret is read once, before the first probe: a command a secret comes
+from is not run again for each, and an `oauth2` token fetched for one probe is
+the others' too. A `wasm` or `wasm-component` module runs in MCPdef's own
+sandbox, where conform does not reach it, and is refused.
+
+What it prints by default is a line for each check, its status first:
+
+```text
+$ mcpdef conform -- ./my-server --stdio
+target     stdio: ./my-server --stdio
+server     my-server 1.4.0
+handshake  initialize: yes, meta: no
+tools      2 tools, under 2025-11-25: `echo`, `delete_repo`
+
+info  revision.2024-11-05    asked for 2024-11-05 with `initialize`, it answered with 2025-11-25
+info  revision.2025-03-26    asked for 2025-03-26 with `initialize`, it answered with 2025-11-25
+info  revision.2025-06-18    asked for 2025-06-18 with `initialize`, it answered with 2025-11-25
+pass  revision.2025-11-25    it speaks 2025-11-25
+info  revision.2026-07-28    asked for 2026-07-28 with `server/discover`, it answered with error -32601: method not found
+pass  revision.unknown       asked for 2099-01-01, which no server speaks, it answered with 2025-11-25, which it speaks
+skip  session.unknown        only a Streamable HTTP server that takes `initialize` gives a session
+skip  session.end            only a Streamable HTTP server that takes `initialize` gives a session
+pass  tools.list             2 tools in 1 page, under 2025-11-25
+pass  tools.unique           2 names, none twice
+pass  tools.names            each name is 1 to 128 of letters, digits, `_`, `-` and `.`
+pass  tools.descriptions     each tool has a description
+pass  tools.schemas          each schema is a JSON Schema object whose `type` is "object"
+pass  tools.annotations      each annotation is a claim it can make, recorded, not tested
+pass  errors.unknown-method  a method it does not have was refused with -32601, method not found
+warn  errors.malformed       a request whose `jsonrpc` is "1.0", all else as its revision has it: it answered with a result, where JSON-RPC 2.0 has an Invalid Request error, -32600
+pass  errors.still-serving   it served a request after both
+
+17 checks: 10 pass, 1 warn, 0 fail, 4 info, 2 skip
+conform calls no tool: it reports what the server says of itself and of its tools, not what a tool does when it is called
+```
+
+`--format json` prints the whole report instead, for a script: what came of
+each request, and each tool's digest. Its members, the ids of its checks and
+their statuses are [kept through 1.x](./STABILITY.md); a check's `detail` is
+words for people, and can change. Either way it goes to standard output,
+whatever the server does, and each secret a URL in it holds is masked, as
+MCPdef masks one in its errors, and so is each argument of a command with a
+credential's shape. Whatever the server sent is shown with each control
+character in it written as its escape. The report says:
+
+- **Which revisions it speaks.** An `initialize` naming each of 2024-11-05,
+  2025-03-26, 2025-06-18 and 2025-11-25, each on a connection of its own: a
+  server speaks a revision when it answers with that one. 2026-07-28 is asked
+  for with `server/discover`. And an `initialize` naming 2099-01-01, which no
+  server speaks: a server is to answer it with a revision it does.
+- **How it opens.** Whether it takes `initialize`, whether it serves a request
+  that carries its own `_meta`, as 2026-07-28 has them, and over Streamable
+  HTTP, whether it requires the session it gives: `required`, `optional`, or
+  `none` when it gives none. The binding it was reached by is the one its
+  first request settled, and every later connection keeps to it.
+- **How a session ends.** What it does with a `DELETE` under the session it
+  gave, and once it takes one, with a request under that session: a session
+  it ended is to be refused with a `404`. It may refuse a `DELETE` with a
+  `405`, to say it lets no client end a session.
+- **Its tools**, every page of `tools/list`, listed under the newest revision
+  it speaks:
+  - each tool's `digest`, the hash `mcpdef pin` records, for a later run to
+    compare;
+  - its `inputSchema` and `outputSchema`: each is to be a JSON Schema object
+    whose `type` is `object`, each keyword JSON Schema defines holding the kind
+    of value it takes, in every schema nested in it, and an `enum` naming a
+    value at least. No more than that is checked: a `pattern` is to be a string,
+    and is not compiled, since its dialect is ECMA-262's, and a `$ref` is not
+    followed;
+  - names two tools share, and from 2025-11-25 on, names that are not 1 to 128
+    of letters, digits, `_`, `-` and `.`;
+  - tools with no description;
+  - what `readOnlyHint`, `destructiveHint`, `idempotentHint` and
+    `openWorldHint` claim, recorded as the server claims them.
+- **How it refuses.** What it answers a method it does not have, where
+  `-32601` is right; a request that is not JSON-RPC 2.0, its `jsonrpc` being
+  `"1.0"` and all else as its revision has it, `_meta` included, where an error
+  is right; and a request it serves, after both. A listing that does not come
+  leaves its tools unchecked, and those checks say so rather than pass.
+
+**It never sends `tools/call`**, so an annotation is recorded, not tested: a
+tool that claims `readOnlyHint` is reported as claiming it. The report says so
+in its `note`, and its `calls_tools` is `false`.
+
+Each check has an id and a status. `pass` is as the revision has it. `warn`
+falls short of what it says a server should do, and `fail` of what it says a
+server must do. `info` says what the server does, such as a revision it does
+not speak, and `skip` says why a check does not apply.
+
+| Check | What it asks |
+|---|---|
+| `revision.2024-11-05` … `revision.2026-07-28` | Whether it speaks each: `fail` only for no answer, or an `initialize` result with no `protocolVersion` |
+| `revision.unknown` | What it answers an `initialize` naming a revision no server speaks |
+| `session.unknown` | Over Streamable HTTP, whether a request under a session it never gave is refused with `404` |
+| `session.end` | Whether a `DELETE` ends the session it gave: `pass` when a request under it after is refused with `404`, `fail` when it is served, `info` for a `405` |
+| `tools.list` | Whether every page of `tools/list` came |
+| `tools.unique`, `tools.names`, `tools.descriptions` | Names given twice, names outside the charset, tools with no description |
+| `tools.schemas`, `tools.annotations` | Each schema's keywords, and each annotation a boolean |
+| `errors.unknown-method`, `errors.malformed`, `errors.still-serving` | How it refuses, and that it still serves after |
+
+It exits `1` when the server answered nothing at all, such as a command that
+does not start or a URL nothing listens on. Otherwise it exits `0`, whatever
+the checks found, unless `--require` names one that did not pass:
+
+```sh
+# In CI, before a server is fronted: it speaks 2025-11-25, and its tools are clean.
+mcpdef conform --server github --require 'revision.2025-11-25,tools.*'
+```
+
+A required check must `pass`: one that warns, fails, only informs or was
+skipped exits `1`, and the error names each, after the report is printed.
+`--require` takes a check's id, or each check of a group, by `revision.*`,
+`session.*`, `tools.*` or `errors.*`: the checks of that group the release
+makes, which a later release can add to. Give it again, or separate them with
+commas, for more. One that names no check is refused, as a flag that does not
+parse is, with `2`.
+
+The report says its format, `"format": 1`. `--timeout` is how long each answer
+is waited for, in seconds: 10 by default, and how long a connection is waited
+for to open. A configured server's secrets are read once, before the first
+probe, as the gateway reads them: a command has 5 s to write its secret, as
+[CONFIG.md § Secrets](./CONFIG.md#secrets) says, whatever `--timeout` is.
+
 ## What the tools cost each agent
 
 Every agent that lists the tools reads the whole `tools/list` answer into its
@@ -846,7 +1134,7 @@ BYTES is what the tools take up in tools/list, which every agent reads into its 
   scanner leave, less a name listed from another server.
 - **BYTES** is what those take up in the answer: each entry as it is sent,
   compact, by the name it is listed by (with its prefix, under
-  `tool_namespace = "prefix"`) and with its `_meta`. The commas between the
+  `tool_namespace = "prefix"`, the default) and with its `_meta`. The commas between the
   entries and the rest of the answer are not counted. The entries are the same
   bytes whichever revision the client speaks.
 - **~TOKENS** is BYTES ÷ 4, rounded: an estimate, since tokenizers differ.
@@ -888,9 +1176,26 @@ A file watcher would miss that.
   table, a `jwks` file's content included, and TLS turned on or off on either
   listener. A listener certificate that does not read, or a name the local CA
   does not vouch for, is refused as `invalid-config`. A refused config changes
-  nothing, and the gateway
+  nothing but what it takes from the client keys (next), and the gateway
   keeps serving the one it had. The watch refuses a config once, not every
   30 s, and looks again when the content changes.
+- **What it takes from the client keys is taken first**, before anything
+  else in it is applied: a key it no longer issues is refused, and a key it
+  keeps loses each role it no longer gives it, holding only the roles both
+  configs give it until the rest is applied. The listen streams opened with a
+  key that goes, or loses a role, end then. The log says so as it happens:
+  `mcpdef: config reload: the client keys it no longer issues are refused
+  from now on: ci-bot`, and `mcpdef: config reload: the roles it takes from
+  the client keys it keeps are taken from now on: nightly (admin)`. A key it
+  takes away opens nothing while the reload opens what it adds, which can
+  take as long as `upstream_timeout_ms`, and what it takes stays taken
+  whatever becomes of the rest. A refusal of the rest says so: `the client
+  keys it no longer issues are refused all the same: ci-bot`, and `the roles
+  it takes from the client keys it keeps are taken all the same: nightly
+  (admin)`. A config refused before any of it is applied takes nothing away:
+  one that does not parse or validate, or under `--bundle-trust`, one the
+  bundle beside it does not hold. The keys it adds, and the roles it adds,
+  apply with the rest.
 - **What applies**, as one step for every call that starts after it: the
   allowlists, denies and profiles, `[[policy]]` rules, `[[role]]`s,
   `upstream_timeout_ms`, `input_capabilities` and `input_timeout_ms`,
@@ -899,7 +1204,9 @@ A file watcher would miss that.
   and the scanner change together, once what the reload opens has opened, so
   that no request is judged by one without the other. A server the reload
   opens is told the new `input_capabilities`; a 2025-11-25 server already
-  connected keeps what it was told as it opened. The upstreams are matched by `id`:
+  connected keeps what it was told as it opened. A reload that starts naming
+  `roots` tells each server told the roots change to ask for them again: one
+  it opened asked as it opened, and was refused. The upstreams are matched by `id`:
   - **added**: it opens before the new config takes effect, so its tools are
     there as soon as the config is. One that does not open starts down and is
     retried, as at startup;
@@ -1175,7 +1482,10 @@ For an MCP client with no identity provider to get a token from:
 2. Give the client the key as a secret: `mcpdef connect <client>
    --token-env MCPDEF_KEY` writes an entry that sends it from that variable.
 3. Its calls are recorded as `key:<client>`. To revoke a key, remove its
-   table and reload: from the next request it opens nothing.
+   table and reload: it opens nothing from the moment the reload begins,
+   before the rest of the config is applied, and stays refused if the rest
+   is refused ([Reloading the config](#reloading-the-config)). A role taken
+   from its `roles` is taken as soon.
 
 ## Monitoring
 
@@ -1186,8 +1496,9 @@ separate port: Prometheus `GET /metrics`
 `mcpdef_upstreams`, `mcpdef_upstream_up{server}`,
 `mcpdef_upstream_restarts_total{server}`, `mcpdef_upstream_cert_expiry_seconds{server}`,
 `mcpdef_upstream_auth_failures_total{server}`,
-`mcpdef_credential_expiry_seconds{server,credential}`, `mcpdef_uptime_seconds`), a
-JSON API
+`mcpdef_credential_expiry_seconds{server,credential}`, a per-caller server's
+`mcpdef_upstream_instances{server}` and `mcpdef_upstream_max_instances{server}`,
+`mcpdef_uptime_seconds`), a JSON API
 ([API.md](./API.md#admin-listener-gatewayadmin)), and the console at `/`. It
 signs its callers in as [`[gateway.admin]`](./CONFIG.md#gatewayadmin--the-admin-listener-console-api-and-metrics)
 says: on loopback with nothing set, anyone on the machine is admin. Where it
@@ -1267,8 +1578,8 @@ every upstream in one report, and names many of the causes below.
 | `MCPdef denied: no governed server exposes tool '<t>'` | No running upstream lists that tool, and no upstream that has not started names it in its `tools` | Check the upstream actually exposes it. Tools are listed when an upstream opens, and again when it sends `notifications/tools/list_changed` where MCPdef hears it ([When an upstream's tools change](#when-an-upstreams-tools-change)). An upstream that adds tools without saying so is listed again only when it opens again: restart that upstream, and MCPdef lists its tools when it starts it again, or restart MCPdef. |
 | stderr: `mcpdef: upstream '<s>' said its tools changed, but listing them again failed: <why>; it keeps the tools it had` | The upstream announced a change, then refused or did not answer `tools/list` in time | Check the upstream. Its next `notifications/tools/list_changed` lists them again, as does its next opening. |
 | A tool vanished from `tools/list` while its server stayed up, and a call to it is `MCPdef denied: … changed since it was pinned (possible rug-pull, graded …)` | The server changed the tool's definition and said so. The re-list found it no longer matches its pin. The ledger has a `tools-changed` record with `rule = "rug-pull"` | Review with `mcpdef diff-tools`; if legitimate, re-approve with `mcpdef pin`, then reload (`kill -HUP`), or approve it from the admin API (`POST /api/v1/servers/<id>/pins`), which saves the pin and serves the tool at once. |
-| warning: `tool '<t>' is offered by '<a>' and '<b>': it is listed once, from '<a>', and a call to it goes there` (`strict: …`, and no start, under strict mode) | Two servers' allowlists both take a tool of that name. A client sees one tool, and every call to it goes to `<a>` | Take the name off one server's allowlist (`deny`), or set `[gateway] tool_namespace = "prefix"` to list each as `<prefix>__<t>`. The admin servers view lists it under `tool_collisions`. |
-| `MCPdef denied: no governed server exposes tool '<t>'`, with `tool_namespace = "prefix"` | Each tool is called by its listed name, `<prefix>__<name>`: a name without a prefix, or with one no server has, is no tool's | Call the name `tools/list` gives. A server's prefix is its `prefix`, or else its `id`. |
+| warning: `tool '<t>' is offered by '<a>' and '<b>': it is listed once, from '<a>', and a call to it goes there` (`strict: …`, and no start, under strict mode) | With `tool_namespace = "off"`, two servers' allowlists both take a tool of that name. A client sees one tool, and every call to it goes to `<a>` | Take the name off one server's allowlist (`deny`), or take out `tool_namespace = "off"` to list each as `<prefix>__<t>`, the default. The admin servers view lists it under `tool_collisions`. |
+| `MCPdef denied: no governed server exposes tool '<t>'`, after upgrading to 0.7.0, or with `tool_namespace = "prefix"` | Each tool is called by its listed name, `<prefix>__<name>`, by default since 0.7.0: a name without a prefix, or with one no server has, is no tool's | Call the name `tools/list` gives, such as `github__list_issues` for `list_issues` on `github`. A server's prefix is its `prefix`, or else its `id`, with `_` for each character a tool name may not hold. `[gateway] tool_namespace = "off"` lists each tool as its server names it, as before 0.7.0. |
 | `MCPdef denied: server '<s>' is not governed by MCPdef` | Tool routed to a server with no policy entry (fail-closed) | Add a `[[server]]` entry for it. |
 | `MCPdef denied: no role grants '<t>' on '<s>'` | RBAC: the caller's roles hold no matching `[[role]]` grant: a token's scopes/roles, or, for a client certificate without a token, the roles `[[identity.cert_map]]` gives its identity | Grant `"<server-glob>:<tool-glob>"` to a role the caller holds, or fix the IdP scopes. For a certificate, map its identity to a role in `[[identity.cert_map]]`: one no entry matches holds none. |
 | `MCPdef denied: tool '<t>' on '<s>' changed since it was pinned (possible rug-pull, graded <grade>: <change>)` | Pinned definition drifted (description/schema/annotations changed), graded worse than `[gateway] pin_accept` takes, or `ungraded` for a pin from before 0.5.0 ([When a tool drifts from its pin](#when-a-tool-drifts-from-its-pin)) | Review with `mcpdef diff-tools`; if legitimate, re-approve with `mcpdef pin`, then reload (`kill -HUP`), or from the admin API (`POST /api/v1/servers/<id>/pins`). The tool is also hidden from `tools/list` until re-pinned. |

@@ -12,7 +12,7 @@
 //! with no `.await` held across the lock. Upstream health is not recorded here:
 //! [`render_upstreams`] renders it from the gateway's live view when scraped.
 
-use crate::gateway::{HealthState, UpstreamStatus};
+use crate::gateway::{HealthState, InstanceCount, UpstreamStatus};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -316,6 +316,10 @@ fn unix_ms() -> u64 {
 /// once one is fetched, and `credential="client_cert"` for the certificate an
 /// HTTPS upstream's connection presents. Like the certificate's expiry, it is
 /// there only for the credentials that say.
+///
+/// `mcpdef_upstream_instances` is how many instances a per-caller upstream
+/// keeps, open or opening, beside `mcpdef_upstream_max_instances`, the most
+/// it may. They are there only for per-caller upstreams.
 pub fn render_upstreams(status: &[UpstreamStatus]) -> String {
     let mut out = String::new();
     out.push_str(
@@ -387,6 +391,34 @@ pub fn render_upstreams(status: &[UpstreamStatus]) -> String {
             out.push_str(&format!(
                 "mcpdef_credential_expiry_seconds{{server=\"{}\",credential=\"{kind}\"}} {expiry}\n",
                 esc(id)
+            ));
+        }
+    }
+    let instances: Vec<(&str, InstanceCount)> = status
+        .iter()
+        .filter_map(|u| Some((u.id.as_str(), u.instances?)))
+        .collect();
+    if !instances.is_empty() {
+        out.push_str(
+            "# HELP mcpdef_upstream_instances The instances a per-caller upstream keeps, open or opening.\n",
+        );
+        out.push_str("# TYPE mcpdef_upstream_instances gauge\n");
+        for (id, count) in &instances {
+            out.push_str(&format!(
+                "mcpdef_upstream_instances{{server=\"{}\"}} {}\n",
+                esc(id),
+                count.open
+            ));
+        }
+        out.push_str(
+            "# HELP mcpdef_upstream_max_instances The most instances a per-caller upstream may keep (max_instances).\n",
+        );
+        out.push_str("# TYPE mcpdef_upstream_max_instances gauge\n");
+        for (id, count) in &instances {
+            out.push_str(&format!(
+                "mcpdef_upstream_max_instances{{server=\"{}\"}} {}\n",
+                esc(id),
+                count.max
             ));
         }
     }
@@ -509,6 +541,7 @@ mod tests {
             auth_failures: 0,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         };
         let text = render_upstreams(&[
             status("a", HealthState::Up, 0),
@@ -532,6 +565,44 @@ mod tests {
         }
         // No upstream has shown a certificate: no expiry, not even its HELP.
         assert!(!text.contains("cert_expiry"), "{text}");
+        // None is per-caller: no instances either.
+        assert!(!text.contains("instances"), "{text}");
+    }
+
+    /// A per-caller upstream's instances, and the most it may keep, are
+    /// gauges of their own; a shared one has neither.
+    #[test]
+    fn a_per_caller_upstreams_instances_are_gauged() {
+        let status = |id: &str, instances: Option<InstanceCount>| UpstreamStatus {
+            id: id.into(),
+            health: HealthState::Up,
+            restarts: 0,
+            last_error: None,
+            tls: None,
+            credential: None,
+            auth_failures: 0,
+            tool_collisions: Vec::new(),
+            offers: None,
+            instances,
+        };
+        let count = InstanceCount {
+            open: 3,
+            max: 16,
+            idle_ms: Some(600_000),
+        };
+        let text = render_upstreams(&[status("browser", Some(count)), status("shared", None)]);
+        for line in [
+            "# TYPE mcpdef_upstream_instances gauge",
+            "mcpdef_upstream_instances{server=\"browser\"} 3",
+            "# TYPE mcpdef_upstream_max_instances gauge",
+            "mcpdef_upstream_max_instances{server=\"browser\"} 16",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing {line:?} in\n{text}"
+            );
+        }
+        assert!(!text.contains("instances{server=\"shared\"}"), "{text}");
     }
 
     #[test]
@@ -553,6 +624,7 @@ mod tests {
             auth_failures: 0,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         };
         let text = render_upstreams(&[
             status("ca", Some(("ca", Some(1_927_843_200)))),
@@ -597,6 +669,7 @@ mod tests {
             auth_failures: failures,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         };
         let text = render_upstreams(&[
             status("plain", 0, None, None),

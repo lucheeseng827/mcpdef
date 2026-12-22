@@ -244,7 +244,7 @@ async fn each_governed_call_is_a_span_in_its_callers_trace() {
     // In `_meta`, with a header of another trace beside it: `_meta` wins.
     let allowed = call(
         port,
-        "echo",
+        "mock__echo",
         Some(json!({ "traceparent": traceparent })),
         &[("traceparent", header.as_str())],
     )
@@ -253,7 +253,7 @@ async fn each_governed_call_is_a_span_in_its_callers_trace() {
     // A header alone.
     let refused = call(
         port,
-        "delete_repo",
+        "mock__delete_repo",
         None,
         &[("traceparent", header.as_str())],
     )
@@ -262,7 +262,7 @@ async fn each_governed_call_is_a_span_in_its_callers_trace() {
     // Neither, and a `_meta` one that does not read.
     call(
         port,
-        "echo",
+        "mock__echo",
         Some(json!({ "traceparent": "00-zz-zz-01" })),
         &[],
     )
@@ -358,7 +358,7 @@ async fn a_busy_endpoint_gets_the_spans_later_and_a_refusing_one_the_next_ones()
     *collector.refusals.lock().unwrap() = vec![StatusCode::SERVICE_UNAVAILABLE; 2];
     let (_running, log, port) = gateway(dir.path(), &endpoint).await;
 
-    call(port, "echo", None, &[]).await;
+    call(port, "mock__echo", None, &[]).await;
     let spans = collector.wait_for(1).await;
     assert_eq!(spans.len(), 1);
     assert_eq!(*collector.refused.lock().unwrap(), 2);
@@ -370,13 +370,13 @@ async fn a_busy_endpoint_gets_the_spans_later_and_a_refusing_one_the_next_ones()
 
     // Refused for good: dropped, and the next call's span still goes.
     *collector.refusals.lock().unwrap() = vec![StatusCode::BAD_REQUEST];
-    call(port, "echo", None, &[]).await;
+    call(port, "mock__echo", None, &[]).await;
     let until = Instant::now() + Duration::from_secs(20);
     while *collector.refused.lock().unwrap() < 3 {
         assert!(Instant::now() < until, "never refused");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    call(port, "echo", None, &[]).await;
+    call(port, "mock__echo", None, &[]).await;
     let spans = collector.wait_for(2).await;
     assert_eq!(spans.len(), 2, "the refused span is not sent again");
     let lines = logged(

@@ -67,6 +67,9 @@ pub mod method {
     pub const ELICITATION_CREATE: &str = "elicitation/create";
     pub const SAMPLING_CREATE_MESSAGE: &str = "sampling/createMessage";
     pub const ROOTS_LIST: &str = "roots/list";
+    /// 2025-11-25: a client telling its server that its roots changed, as it
+    /// said at `initialize` it would (`roots.listChanged`).
+    pub const ROOTS_LIST_CHANGED: &str = "notifications/roots/list_changed";
 }
 
 /// The JSON-RPC protocol version string MCP uses.

@@ -153,7 +153,7 @@ async fn echo(gw: Gateway) -> (String, bool) {
     let call = Message::request(
         Id::Num(1),
         method::TOOLS_CALL,
-        Some(json!({ "name": "echo", "arguments": {} })),
+        Some(json!({ "name": "remote__echo", "arguments": {} })),
     );
     let reply = gw.handle(call).await.unwrap().expect("a reply");
     let result = reply.result.expect("a result");
@@ -368,7 +368,7 @@ async fn the_client_secret_and_the_tokens_are_in_no_record_log_line_or_admin_ans
         let request = Message::request(
             Id::Num(1),
             method::TOOLS_CALL,
-            Some(json!({ "name": "echo", "arguments": {} })),
+            Some(json!({ "name": "remote__echo", "arguments": {} })),
         );
         client
             .post(format!("http://127.0.0.1:{listen}/mcp"))

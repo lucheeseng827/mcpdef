@@ -334,7 +334,11 @@ fn stdin_unwaited() -> std::io::Result<(tokio::io::DuplexStream, StdinFailed)> {
 /// (`[gateway] input_capabilities`). The client's answer, a response, goes
 /// back to that server, and is not run as a request. One given up on is
 /// cancelled with the client by `notifications/cancelled`. The end of the
-/// input answers each still waiting for the client as unanswered.
+/// input answers each still waiting for the client as unanswered. While it
+/// can be asked for its roots, each 2025-11-25 server told at `initialize`
+/// that they change is told `notifications/roots/list_changed` when the
+/// client says they changed, and once when it says it is initialized, since
+/// a server that asked before then was refused.
 ///
 /// Reading stops when the gateway is asked to stop ([`Gateway::shut_down`]),
 /// as at the end of the input: what was read is answered.
@@ -417,7 +421,16 @@ where
                         asking: Arc::clone(&asking),
                     };
                     serving = Some(gw.serve_input(Arc::new(client)));
+                    // A server that asked for its roots before now was
+                    // refused, and is told to ask again.
+                    gw.roots_changed();
                 }
+            }
+            if asked == Some(method::ROOTS_LIST_CHANGED) && msg.is_notification() {
+                // Its servers are told, if they can ask it for them: not
+                // before it says it is initialized.
+                gw.roots_changed();
+                continue;
             }
             if asked == Some(method::CANCELLED) && msg.is_notification() {
                 // One that is not a notification as JSON-RPC 2.0 has it is

@@ -271,8 +271,19 @@ impl Gateway {
                                 credentials,
                             ),
                         };
-                        if let Some(Ok(opened)) = opened.get(&i) {
-                            opened.fill(&mut slot);
+                        let (connect, options) = (&p.server.connect, p.server.options);
+                        match opened.get(&i) {
+                            // A per-caller one's callers get new instances,
+                            // each opened by its caller's next request.
+                            Some(Ok(opened)) => {
+                                opened.fill(&mut slot);
+                                slot.serve_callers_as(connect, options);
+                            }
+                            // A changed one's callers are served on its old
+                            // settings, as its connection is, until its
+                            // keeper opens the new ones.
+                            _ if existing.is_some() => {}
+                            _ => slot.serve_callers_as(connect, options),
                         }
                         slot
                     }

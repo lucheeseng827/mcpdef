@@ -303,23 +303,23 @@ async fn a_strict_gateway_serves_every_upstream_and_writes_none_of_their_secrets
     // Each stdio server has its own key, and not the other's, nor the
     // variable MCPdef reads the first from.
     let env = |name: &str| json!({ "name": name });
-    let (text, _, _) = call("gh_env", env("GITHUB_PERSONAL_ACCESS_TOKEN")).await;
+    let (text, _, _) = call("github__gh_env", env("GITHUB_PERSONAL_ACCESS_TOKEN")).await;
     assert_eq!(text, GITHUB_TOKEN);
-    let (text, _, _) = call("slack_env", env("SLACK_BOT_TOKEN")).await;
+    let (text, _, _) = call("slack__slack_env", env("SLACK_BOT_TOKEN")).await;
     assert_eq!(text, SLACK_TOKEN);
     let mut answers = Vec::new();
     for (tool, name) in [
-        ("gh_env", "SLACK_BOT_TOKEN"),
-        ("slack_env", "GITHUB_PERSONAL_ACCESS_TOKEN"),
-        ("slack_env", "MCPDEF_GITHUB_TOKEN"),
-        ("gh_env", "MCPDEF_GITHUB_TOKEN"),
+        ("github__gh_env", "SLACK_BOT_TOKEN"),
+        ("slack__slack_env", "GITHUB_PERSONAL_ACCESS_TOKEN"),
+        ("slack__slack_env", "MCPDEF_GITHUB_TOKEN"),
+        ("github__gh_env", "MCPDEF_GITHUB_TOKEN"),
     ] {
         let (text, failed, answer) = call(tool, env(name)).await;
         assert_eq!((text.as_str(), failed), ("(unset)", false), "{tool} {name}");
         answers.push(answer);
     }
     // The remote upstream took the client certificate and the token.
-    let (text, failed, answer) = call("remote_echo", json!({})).await;
+    let (text, failed, answer) = call("remote__remote_echo", json!({})).await;
     assert_eq!((text.as_str(), failed), ("remote:ok", false));
     answers.push(answer);
     assert!(!remote.client_certificates().is_empty());
@@ -327,7 +327,7 @@ async fn a_strict_gateway_serves_every_upstream_and_writes_none_of_their_secrets
     // authorization server repeats the client secret, and it goes no further.
     *idp.revoked.lock().unwrap() = true;
     *idp.refusing.lock().unwrap() = true;
-    let (text, failed, answer) = call("remote_echo", json!({})).await;
+    let (text, failed, answer) = call("remote__remote_echo", json!({})).await;
     assert!(failed, "{text}");
     assert!(
         text.contains(&format!(
@@ -340,7 +340,7 @@ async fn a_strict_gateway_serves_every_upstream_and_writes_none_of_their_secrets
     // Restored: the next call fetches a token, and is taken.
     *idp.revoked.lock().unwrap() = false;
     *idp.refusing.lock().unwrap() = false;
-    let (text, failed, answer) = call("remote_echo", json!({})).await;
+    let (text, failed, answer) = call("remote__remote_echo", json!({})).await;
     assert_eq!((text.as_str(), failed), ("remote:ok", false));
     answers.push(answer);
 

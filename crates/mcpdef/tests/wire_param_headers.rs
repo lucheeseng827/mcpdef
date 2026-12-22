@@ -104,7 +104,7 @@ impl Setup {
         extra: &str,
     ) -> Self {
         let config = format!(
-            "[gateway]\naudit = {:?}\nwire = \"dual\"\n\n{server}\n{extra}",
+            "[gateway]\naudit = {:?}\nwire = \"dual\"\ntool_namespace = \"off\"\n\n{server}\n{extra}",
             dir.path().join("audit.log").display().to_string(),
         );
         let path = dir.path().join("mcpdef.toml");

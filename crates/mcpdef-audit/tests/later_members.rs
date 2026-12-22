@@ -66,7 +66,12 @@ fn ledger(attrs: Vec<Attrs>) -> (tempfile::TempDir, PathBuf, Vec<Record>) {
     (dir, path, records)
 }
 
-fn lines(path: &Path) -> Vec<String> {
+/// The line of the first record a test appends: a new ledger's first line is
+/// the record that says its format, which this file is not about.
+const FIRST: usize = 1;
+
+/// Every line of the ledger at `path`.
+fn all_lines(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -74,20 +79,38 @@ fn lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Rewrite line `n` through `edit`, which sees it as a JSON object.
-fn edit_line(path: &Path, n: usize, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
-    let mut all = lines(path);
-    let mut value: Value = serde_json::from_str(&all[n]).unwrap();
-    edit(value.as_object_mut().unwrap());
-    all[n] = value.to_string();
+/// The lines of the records a test appended.
+fn lines(path: &Path) -> Vec<String> {
+    all_lines(path).split_off(FIRST)
+}
+
+/// The records a test appended, as the ledger holds them.
+fn recorded(path: &Path) -> Vec<Record> {
+    let mut all = read_all(path).unwrap();
+    assert_eq!(all[0].kind.as_deref(), Some("ledger"), "its format first");
+    all.split_off(FIRST)
+}
+
+/// Write `line` in place of the line of the record a test appended `n`th.
+fn put_line(path: &Path, n: usize, line: String) {
+    let mut all = all_lines(path);
+    all[n + FIRST] = line;
     std::fs::write(path, all.join("\n") + "\n").unwrap();
 }
 
-/// Insert `members` (raw JSON text, e.g. `"a":1,`) just after line `n`'s `{`.
+/// Rewrite the line of the record appended `n`th through `edit`, which sees
+/// it as a JSON object.
+fn edit_line(path: &Path, n: usize, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let mut value: Value = serde_json::from_str(&lines(path)[n]).unwrap();
+    edit(value.as_object_mut().unwrap());
+    put_line(path, n, value.to_string());
+}
+
+/// Insert `members` (raw JSON text, e.g. `"a":1,`) just after the `{` of the
+/// line of the record appended `n`th.
 fn splice_line(path: &Path, n: usize, members: &str) {
-    let mut all = lines(path);
-    all[n] = format!("{{{members}{}", &all[n][1..]);
-    std::fs::write(path, all.join("\n") + "\n").unwrap();
+    let line = &lines(path)[n];
+    put_line(path, n, format!("{{{members}{}", &line[1..]));
 }
 
 #[test]
@@ -109,7 +132,7 @@ fn every_kind_and_member_is_written_and_verifies() {
     let report = verify(&path).unwrap();
     assert!(report.ok(), "broken at {:?}", report.broken_at);
 
-    let back = read_all(&path).unwrap();
+    let back = recorded(&path);
     assert_eq!(back, written);
     let kinds: Vec<Option<&str>> = back.iter().map(|r| r.kind.as_deref()).collect();
     assert_eq!(
@@ -150,7 +173,7 @@ fn deleting_any_later_member_breaks_the_chain() {
             r.remove(member).expect("present");
         });
         let report = verify(&path).unwrap();
-        assert_eq!(report.broken_at, Some(1), "deleting {member}");
+        assert_eq!(report.broken_at, Some(2), "deleting {member}");
     }
 }
 
@@ -179,7 +202,8 @@ fn adding_or_changing_a_later_member_breaks_the_chain() {
     for (what, n, edit) in edits {
         let (_dir, path, _) = ledger(vec![Attrs::default(), full()]);
         edit_line(&path, n, edit);
-        assert_eq!(verify(&path).unwrap().broken_at, Some(n as u64), "{what}");
+        let seq = (n + FIRST) as u64;
+        assert_eq!(verify(&path).unwrap().broken_at, Some(seq), "{what}");
     }
 }
 
@@ -197,7 +221,7 @@ fn member_order_within_a_line_does_not_matter() {
         .collect();
     let reordered = format!("{{{}}}", reversed.join(","));
     assert_ne!(reordered, original);
-    std::fs::write(&path, reordered + "\n").unwrap();
+    put_line(&path, 0, reordered);
     assert!(verify(&path).unwrap().ok());
 }
 
@@ -221,7 +245,7 @@ fn a_value_cannot_pose_as_another_member() {
             r.insert("uri".into(), "file:///x".into());
             r.insert("actor".into(), "admin".into());
         });
-        assert_eq!(verify(&path).unwrap().broken_at, Some(0), "{uri:?}");
+        assert_eq!(verify(&path).unwrap().broken_at, Some(1), "{uri:?}");
     }
 }
 
@@ -380,7 +404,7 @@ fn reload() -> Attrs {
 fn a_reload_records_the_config_digests() {
     let (_dir, path, written) = ledger(vec![reload(), Attrs::default()]);
     assert!(verify(&path).unwrap().ok());
-    assert_eq!(read_all(&path).unwrap(), written);
+    assert_eq!(recorded(&path), written);
     let line = &lines(&path)[0];
     assert!(line.contains(&format!("\"config_from\":\"sha256:{}\"", "a".repeat(64))));
     assert!(line.contains(&format!("\"config_to\":\"sha256:{}\"", "b".repeat(64))));
@@ -440,7 +464,7 @@ fn tools_changed() -> Attrs {
 fn a_tools_changed_record_carries_its_counts() {
     let (_dir, path, written) = ledger(vec![tools_changed(), Attrs::default()]);
     assert!(verify(&path).unwrap().ok());
-    assert_eq!(read_all(&path).unwrap(), written);
+    assert_eq!(recorded(&path), written);
     let line = &lines(&path)[0];
     assert!(
         line.contains(r#""tool_changes":{"added":1,"removed":2,"changed":3,"drifted":1}"#),
@@ -457,13 +481,13 @@ fn a_tools_changed_record_carries_its_counts() {
         edit_line(&path, 0, |obj| {
             obj["tool_changes"][count] = Value::from(7);
         });
-        assert_eq!(verify(&path).unwrap().broken_at, Some(0), "{count}");
+        assert_eq!(verify(&path).unwrap().broken_at, Some(1), "{count}");
     }
     let (_dir, path, _) = ledger(vec![tools_changed()]);
     edit_line(&path, 0, |obj| {
         obj.remove("tool_changes");
     });
-    assert_eq!(verify(&path).unwrap().broken_at, Some(0));
+    assert_eq!(verify(&path).unwrap().broken_at, Some(1));
 }
 
 /// A count named twice would let the verifier and a SIEM read different
@@ -551,7 +575,7 @@ fn drifted() -> Attrs {
 fn a_drift_is_written_with_its_grade_and_changes_and_the_hash_covers_them() {
     let (_dir, path, written) = ledger(vec![drifted(), Attrs::default()]);
     assert!(verify(&path).unwrap().ok());
-    assert_eq!(read_all(&path).unwrap(), written);
+    assert_eq!(recorded(&path), written);
     let line = &lines(&path)[0];
     assert!(
         line.contains(
@@ -572,7 +596,7 @@ fn a_drift_is_written_with_its_grade_and_changes_and_the_hash_covers_them() {
     for (n, edit) in edits.into_iter().enumerate() {
         let (_dir, path, _) = ledger(vec![drifted()]);
         edit_line(&path, 0, edit);
-        assert_eq!(verify(&path).unwrap().broken_at, Some(0), "edit {n}");
+        assert_eq!(verify(&path).unwrap().broken_at, Some(1), "edit {n}");
     }
 }
 
@@ -644,7 +668,7 @@ fn bundled() -> Attrs {
 fn a_bundle_is_written_with_its_revision_and_key_and_the_hash_covers_them() {
     let (_dir, path, written) = ledger(vec![bundled(), Attrs::default()]);
     assert!(verify(&path).unwrap().ok());
-    assert_eq!(read_all(&path).unwrap(), written);
+    assert_eq!(recorded(&path), written);
     let line = &lines(&path)[0];
     assert!(
         line.contains(
@@ -663,7 +687,7 @@ fn a_bundle_is_written_with_its_revision_and_key_and_the_hash_covers_them() {
     for (n, edit) in edits.into_iter().enumerate() {
         let (_dir, path, _) = ledger(vec![bundled()]);
         edit_line(&path, 0, edit);
-        assert_eq!(verify(&path).unwrap().broken_at, Some(0), "edit {n}");
+        assert_eq!(verify(&path).unwrap().broken_at, Some(1), "edit {n}");
     }
 
     let rec = &written[0];

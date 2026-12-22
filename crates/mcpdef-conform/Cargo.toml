@@ -1,0 +1,23 @@
+[package]
+name = "mcpdef-conform"
+description = "MCPdef — probe an MCP server without calling a tool: the revisions it speaks, its handshake, its tool list's hygiene, its error discipline and a digest of each tool (OSS engine)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mcpdef-core.workspace = true
+mcpdef-transport.workspace = true
+mcpdef-pin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# A Streamable HTTP server for the tests, whose session each test sets.
+axum.workspace = true

@@ -1,0 +1,11 @@
+{
+  "config": "[gateway]\naudit = \"audit.log\"\nstate_dir = \"state\"\n\n[[server]]\nid = \"github\"\ntransport = \"stdio\"\ncommand = [\"true\"]\ntools = [\"list_issues\", \"get_me\"]\n",
+  "issued_at": "2026-11-28T09:20:36.289Z",
+  "mcpdef_bundle": 1,
+  "revision": 2,
+  "signature": {
+    "alg": "EdDSA",
+    "kid": "mcpdef:bundle:DNgXa2Dayh93",
+    "sig": "6516afc70a36e9d9d9075766fc300f9e7e0a6f8d6f54103a0af2f4cb0cad4d8f4bc20004b1dbaf4159c931cd1d6e88f85d9bcfab8773cc88dca153a2374b1601"
+  }
+}

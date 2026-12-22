@@ -1,0 +1,139 @@
+{
+  "schema": 1,
+  "generated_at_unix": 1797937802,
+  "mcpdef_version": "mcpdef 0.6.0  ·  MCP gateway & governance plane",
+  "commit": "f235cb454",
+  "note": "static-musl build; per-caller beside shared",
+  "machine": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpus": 4,
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "mem_total_kb": 16473332
+  },
+  "params": {
+    "quick": false,
+    "long": true,
+    "warmup": 300,
+    "requests": 30000,
+    "concurrency": [
+      1
+    ],
+    "slow_ms": 5000,
+    "neighbour_upstreams": 20,
+    "neighbour_concurrency": 8,
+    "neighbour_alone_ms": 5000,
+    "neighbour_beside_ms": 15000,
+    "idle_upstreams": 10,
+    "idle_load_requests": 1000
+  },
+  "scenarios": {
+    "allowed": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 20,
+          "p50_us": 76,
+          "p90_us": 107,
+          "p99_us": 160,
+          "max_us": 1022,
+          "mean_us": 81,
+          "rps": 12187.53663154565
+        },
+        "gateway": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 140,
+          "p50_us": 186,
+          "p90_us": 238,
+          "p99_us": 335,
+          "max_us": 1910,
+          "mean_us": 195,
+          "rps": 5104.209779090999
+        },
+        "added_p50_us": 110,
+        "added_p99_us": 175,
+        "ratio_p50": 2.4473684210526314,
+        "ratio_p99": 2.09375
+      }
+    ],
+    "allowed_bearer": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 22,
+          "p50_us": 75,
+          "p90_us": 105,
+          "p99_us": 154,
+          "max_us": 434,
+          "mean_us": 80,
+          "rps": 12337.878538420593
+        },
+        "gateway": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 171,
+          "p50_us": 230,
+          "p90_us": 313,
+          "p99_us": 457,
+          "max_us": 4552,
+          "mean_us": 245,
+          "rps": 4062.563569428955
+        },
+        "added_p50_us": 155,
+        "added_p99_us": 303,
+        "ratio_p50": 3.066666666666667,
+        "ratio_p99": 2.9675324675324677
+      }
+    ],
+    "allowed_bearer_per_caller": [
+      {
+        "concurrency": 1,
+        "direct": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 18,
+          "p50_us": 79,
+          "p90_us": 110,
+          "p99_us": 158,
+          "max_us": 3240,
+          "mean_us": 83,
+          "rps": 11902.59654850108
+        },
+        "gateway": {
+          "n": 30000,
+          "errors": 0,
+          "min_us": 186,
+          "p50_us": 305,
+          "p90_us": 480,
+          "p99_us": 736,
+          "max_us": 4977,
+          "mean_us": 334,
+          "rps": 2987.2121807870294
+        },
+        "added_p50_us": 226,
+        "added_p99_us": 578,
+        "ratio_p50": 3.8607594936708862,
+        "ratio_p99": 4.658227848101266
+      }
+    ],
+    "per_caller_first_call": {
+      "callers": 32,
+      "first_call": {
+        "n": 32,
+        "errors": 0,
+        "min_us": 1100,
+        "p50_us": 1336,
+        "p90_us": 1442,
+        "p99_us": 2617,
+        "max_us": 2617,
+        "mean_us": 1367,
+        "rps": 513.7243713346168
+      }
+    }
+  }
+}

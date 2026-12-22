@@ -137,5 +137,6 @@ async fn gateway_bridges_to_a_streamable_http_upstream() {
     drop(gw);
     let report = verify(&audit).unwrap();
     assert!(report.ok());
-    assert_eq!(report.records, 2); // one allow + one deny
+    // One allow and one deny, after the one that says the ledger's format.
+    assert_eq!(report.records, 3);
 }

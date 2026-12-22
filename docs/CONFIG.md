@@ -109,10 +109,37 @@ result, and otherwise to the first in config order.
 
 ## Tool names
 
-`tools/list` gives each tool name once. A name more than one server offers (its
-server lists it, and its allowlist takes it) is listed once, from the first of
-them in config order, and a call to it goes there. The other servers' copies
-are not listed.
+**Prefixed, by default.** With `[gateway] tool_namespace = "prefix"`, the
+default, every tool is listed as `<prefix>__<name>`, such as
+`github__create_issue`, and called by that name. A single server's tools are
+too: a name says which server a call goes to, and does not change when a
+second server is added. MCPdef takes the prefix off and sends the upstream the
+name it knows. A server's prefix is its `prefix`, or else its `id`, with each
+character a tool name may not hold written as `_`: `my server` gives
+`my_server__create_issue`. A tool name may hold letters, digits, `_`, `-` and
+`.`. Only the listed name changes. `tools`, `deny`, a profile, a `[[role]]`
+grant, a `[[policy]]` rule's `tools`, the per-tool rate limit, the pin store
+and the audit ledger all name the tool as its server does (`github`,
+`create_issue`), so switching prefixes on or off moves no pin. On the
+2026-07-28 wire a client's `Mcp-Name` mirrors the name it calls, which is the
+prefixed one. `mcpdef up` and `mcpdef import` write `tool_namespace` into the
+config they write.
+
+`validate` refuses a `prefix` a tool name may not start with: an empty one, or
+one with a character other than letters, digits, `_`, `-` and `.`. It warns
+about:
+- a listed name longer than 50 characters: some clients cut or refuse a long
+  tool name once they add a prefix of their own;
+- two servers that share a prefix.
+
+Two prefixed names can still meet: `gh` with `x__y` and `gh__x` with `y` both
+give `gh__x__y`. That is a collision like any other.
+
+**As served.** With `tool_namespace = "off"`, the default before 0.7.0, each
+tool is listed as its server names it, and each name once. A name more than one
+server offers (its server lists it, and its allowlist takes it) is listed once,
+from the first of them in config order, and a call to it goes there. The other
+servers' copies are not listed.
 
 A collision is reported, naming every server that offers the name:
 - by `mcpdef validate`, for a name two allowlists give outright (a pattern
@@ -124,28 +151,15 @@ A collision is reported, naming every server that offers the name:
 
 A tool that drifts from its pin, or whose description trips the scanner, keeps
 its name. It is hidden, and a call to it is refused; it is not handed to the
-next server that offers the name.
+next server that offers the name. A `prefix` set while `tool_namespace` is off
+is warned about: nothing uses it.
 
-**Prefixes.** With `[gateway] tool_namespace = "prefix"`, every tool is listed
-as `<prefix>__<name>`, such as `gh__create_issue`, and called by that name.
-MCPdef takes the prefix off and sends the upstream the name it knows. A
-server's prefix is its `prefix`, or else its `id`. Only the listed name
-changes. `tools`, `deny`, a profile, a `[[role]]` grant, a `[[policy]]` rule's
-`tools`, the per-tool rate limit, the pin store and the audit ledger all name
-the tool as its server does (`github`, `create_issue`), so switching prefixes
-on moves no pin. On the 2026-07-28 wire a client's `Mcp-Name` mirrors the name
-it calls, which is the prefixed one.
-
-`validate` refuses a prefix a tool name may not start with: an empty one, or
-one with a character other than letters, digits, `_`, `-` and `.`. It warns
-about:
-- a listed name longer than 50 characters: some clients cut or refuse a long
-  tool name once they add a prefix of their own;
-- two servers that share a prefix;
-- a `prefix` set while `tool_namespace` is off, where nothing uses it.
-
-Two prefixed names can still meet: `gh` with `x__y` and `gh__x` with `y` both
-give `gh__x__y`. That is a collision like any other.
+**Hook and filter mode** list no tools. A client calls each by the name its own
+server gives it, which hook mode reads from the client's `mcp__<server>__<tool>`
+and filter mode from the request the proxy routes, under either setting. So
+what `tools/list` would show is no finding of theirs, even under
+[strict mode](#strict-mode): not a name two servers offer, one listed too long,
+or a prefix.
 
 ## Variables from the environment, and a config on standard input
 
@@ -333,11 +347,11 @@ token, value, password or client secret, and the console's
   `resources`, or their `prompts`, patterns overlap;
 - **a resource grant to no server**: a `resource_grants` entry whose server
   part matches no `[[server]]`, as a URI written alone would;
-- **a tool name more than one server offers**: named outright by two
-  allowlists, or found at startup among what the servers offer, as
-  [Tool names](#tool-names) says;
-- **with prefixes, a listed name longer than 50 characters, or a prefix two
-  servers share**, and **a `prefix` set while `tool_namespace` is off**.
+- **with prefixes, the default, a listed name longer than 50 characters, or a
+  prefix two servers share**;
+- **without them, a tool name more than one server offers**: named outright by
+  two allowlists, or found at startup among what the servers offer, as
+  [Tool names](#tool-names) says, and **a `prefix` set**, which nothing uses.
 
 Where it applies:
 
@@ -346,8 +360,10 @@ Where it applies:
   a CI gate wants.
 - **The gateway does not start with it**: `mcpdef run`, `up` and `call` list
   each finding and exit. Nor does it start once its upstreams open if they
-  offer a tool name more than one of them does, or, with prefixes, a name too
-  long: what a server offers is known only then.
+  offer, with prefixes, a name too long, or, without them, a tool name more
+  than one of them does: what a server offers is known only then. Hook and
+  filter mode, which list no tools, take nothing about tool names as a finding
+  ([Tool names](#tool-names)).
 - **A reload to it is refused**, as `invalid-config`, and the gateway keeps
   serving the config it had. A reload that turns `strict` on or off applies
   like any other, and the new config is checked as it says. What the servers
@@ -383,13 +399,13 @@ Struct: `GatewayConfig` (`config.rs`).
 | `upstream_timeout_ms` | int (ms) | `300000` (five minutes); `0` = no timeout | Per-call upstream bound, covering the whole call: waiting for a slot under the server's `max_inflight`, sending the request (a Streamable-HTTP POST, a wasm module's run) and waiting for the reply. A wedged upstream is failed as an audited `upstream-timeout` instead of hanging the gateway; a reply that arrives later is dropped. Also bounds each upstream's opening, at startup and on every restart: one that does not open in time starts down and is retried. With `0`, an opening waits as long as it takes. The `tools/list` MCPdef sends when an upstream says its tools changed, and the `resources/subscribe` it sends of its own, wait 30 s at most, or this where it is shorter. A tool that runs longer than five minutes needs this raised, or `0`: progress notifications do not extend it. A `spec = "auto"` upstream gets the era probe's 5s **on top of** this for its opening, since the probe measures something else — see [WIRE.md](./WIRE.md). |
 | `allowed_origins` | array of strings | `[]` | Extra `Origin` values accepted on the HTTP listener beyond loopback (`localhost`/`127.0.0.1`/`::1`, any port, always allowed; requests with no Origin always pass). Anything else → `403` (DNS-rebinding defense). |
 | `max_subscriptions` | int ≥ 1 | `256` | The most `subscriptions/listen` streams open at once, every client's together, over HTTP and stdio. Past it, a new one is refused with JSON-RPC error `-32000`. A stream holds no place under `max_inflight`. A reload's value applies to the streams opened after it; one already open stays. |
-| `input_capabilities` | array of `"elicitation"`, `"sampling"`, `"roots"` | `[]` | What a 2025-11-25 server is told, at `initialize`, that MCPdef's client may be asked for, each as `{}`: an elicitation is a form, a sampling uses no tools, the roots are not said to change. Such a server asks with a request of its own, which MCPdef relays to a 2025-11-25 client on stdio that said it is initialized and declared it can answer it. During a 2026-07-28 client's `tools/call` that declares one named here, it goes to that client in an `InputRequiredResult` instead, and its retry answers the server ([WIRE.md](./WIRE.md)). A request for one not named here is refused `-32601`, as is every one by default, and recorded under `input-required`. A 2026-07-28 server is told on each request what the client itself declared, and is not bound by this. A reload's value judges each request once what the reload opens has opened, together with the reload's `[gateway.inspect]`, and is what a server it opens is told: one open already was told what was named as it opened. |
+| `input_capabilities` | array of `"elicitation"`, `"sampling"`, `"roots"` | `[]` | What a 2025-11-25 server is told, at `initialize`, that MCPdef's client may be asked for: `elicitation` and `sampling` as `{}`, since an elicitation is a form and a sampling uses no tools, and `roots` as `{"listChanged": true}`. Such a server asks with a request of its own, which MCPdef relays to a 2025-11-25 client on stdio that said it is initialized and declared it can answer it. With `roots` named as a server opens, that server is sent `notifications/roots/list_changed` when that client says its roots changed, once when it says it is initialized, and once when a reload starts naming `roots`. During a 2026-07-28 client's `tools/call` that declares one named here, it goes to that client in an `InputRequiredResult` instead, and its retry answers the server ([WIRE.md](./WIRE.md)). A request for one not named here is refused `-32601`, as is every one by default, and recorded under `input-required`. A 2026-07-28 server is told on each request what the client itself declared, and is not bound by this. A reload's value judges each request once what the reload opens has opened, together with the reload's `[gateway.inspect]`, and is what a server it opens is told: one open already was told what was named as it opened. |
 | `input_timeout_ms` | int (ms) ≥ 1 | `600000` | How long a request relayed to the client may wait for its answer, since a person may be answering it. Past it, the server is answered `-32603` and the client is sent `notifications/cancelled`. It is also how long a 2026-07-28 client's call, parked on an `InputRequiredResult`, waits for its retry: past it, the server is answered `-32603`, and the state is refused. The server's calls do not count the wait against `upstream_timeout_ms`. A reload's value applies to the requests relayed, and the calls parked, after it. |
 | `max_inflight` | int | unset = unlimited | Max concurrent in-flight HTTP requests; excess is shed with `503` + `Retry-After: 1` (fail-fast load-shedding). A request keeps its slot until its call ends, even if its client disconnects first. Over stdio, at most 64 requests run at once and 64 more wait for their turn; past those, a request is refused with JSON-RPC error `-32000`, and reading goes on, so a client can always cancel a request. |
 | `wire` | `legacy` \| `dual` \| `modern` | `legacy` | Which MCP revisions the HTTP listener serves. `legacy` = 2025-11-25 only (an `initialize` handshake); `modern` = the stateless 2026-07-28 only; `dual` = both on the one endpoint, chosen per request. Defaults to `legacy` so an upgrade never changes what a deployment accepts. See [WIRE.md](./WIRE.md). |
 | `watch_config` | bool | `false` | Every 30 s, check whether the config, or a file it names (a `[gateway.auth] jwks` file, a wasm module, a file a TLS table names), changed, and reload if so. The check compares content, so it also sees a Kubernetes ConfigMap update, which swaps a symlink instead of writing the file. `SIGHUP` reloads with or without it. See [OPERATIONS.md § Reloading the config](./OPERATIONS.md#reloading-the-config). |
 | `strict` | bool | `false` | Make every warning an error: a secret written in the config, a secret file others can read, a certificate not checked, credentials sent in the clear, a listener open to other machines with neither TLS nor auth. `mcpdef validate` fails on such a config, the gateway does not start with it, and a reload to it is refused. And an upstream that does not open at startup fails the start, instead of starting down and being retried. See [Strict mode](#strict-mode). |
-| `tool_namespace` | `off` \| `prefix` | `off` | How `tools/list` names each tool. `off`: as its server names it, with a name more than one server offers listed once, from the first. `prefix`: as `<prefix>__<name>`, each server's `prefix` or else its `id` before the `__`. See [Tool names](#tool-names). |
+| `tool_namespace` | `prefix` \| `off` | `prefix` | How `tools/list` names each tool, and so what a call names. `prefix`: as `<prefix>__<name>`, each server's `prefix` or else its `id` before the `__`, a single server's tools too. `off`: as its server names it, with a name more than one server offers listed once, from the first (the default before 0.7.0). Hook and filter mode list no tools, and judge the client's own names under either. See [Tool names](#tool-names). |
 | `state_dir` | path | `"./mcpdef-state"` | Where MCPdef keeps what it makes for itself: under `tls/`, the local CA and the certificate it issues the listeners with `[gateway.tls] mode = "self-signed"`. The directory is made `0700` and the keys in it `0600`. Keep it across restarts and upgrades: a new CA is one every client has to trust anew. |
 
 A reload (`SIGHUP`, or `watch_config`) applies every setting except these:
@@ -1536,6 +1552,9 @@ Struct: `ServerConfig`. At least one is required.
 | `transport` | all | `"stdio"` \| `"streamable-http"` \| `"sse"` \| `"wasm"` \| `"wasm-component"` | — | How MCPdef reaches the upstream (`SUPPORTED_TRANSPORTS`). `streamable-http` auto-falls back to the legacy SSE bridge on a 400/404/405; `sse` forces it. MCPdef restarts an upstream that goes down; an HTTP one (`streamable-http`, `sse`) also counts as down after 5 calls in a row fail or time out. See [OPERATIONS.md § Upstream supervision](./OPERATIONS.md#upstream-supervision). |
 | `spec` | all | `2025-11-25` \| `2026-07-28` \| `auto` | `2025-11-25` | Which MCP revision this server speaks. `2026-07-28` has no `initialize`, so MCPdef opens it with `server/discover` and puts the version, its identity and its capabilities on every request. `auto` asks the server for `initialize` and uses what the answer proves — on any transport, since that probe *is* the opening request rather than an extra one. Otherwise a fact about the server, not a preference — set it wrong and startup fails naming this knob. See [WIRE.md](./WIRE.md). |
 | `command` | stdio | argv array | — (required) | The child process to spawn. |
+| `isolation` | stdio, streamable-http, sse | `"shared"` \| `"per-caller"` | `"shared"` | Whether its callers share the server, or each has an instance of its own: for a stdio server a process, and for an HTTP server a session of its own, opened by the caller's first request that needs it. A caller is the subject of its token at the issuer that minted it, a client key's name among them, else its client certificate's identity; a request neither names is refused such a server, as `no-caller`. Over HTTP, callers are kept apart as far as the server keeps each session's state apart: an instance given no session is refused, as `no-session`. `validate` refuses it on `wasm` and `wasm-component`, and on a `streamable-http` server with `spec = "2026-07-28"`, which gives no session, and warns of a per-caller server when the gateway takes neither a token nor a certificate. See [OPERATIONS.md § An upstream for each caller](./OPERATIONS.md#an-upstream-for-each-caller). |
+| `max_instances` | per-caller | integer ≥ 1 | `16` | The most instances it keeps at once, open or opening. A request of a caller with none, past it, is refused as `max-instances`, and recorded so; a caller with one is served. No instance is stopped to make room, idle or not. `validate` refuses it on a shared server. |
+| `idle_ms` | per-caller | integer (ms) | `600000` (ten minutes) | How long an instance may serve no request before it is stopped, and recorded so (`kind = "upstream"`, `method = "stop"`, `rule = "idle"`); an HTTP instance's session is ended then. `0`: never. `validate` refuses it on a shared server. |
 | `env` | stdio | table of name → [secret](#secrets) | `{}` | Env vars injected into the child — the token-broker path: MCPdef holds the upstream's credential and the client's bearer is never passed through. A string is the value itself; `{ file = … }`, `{ env = … }` and `{ exec = […] }` are read each time the server starts, a restart included, so a rotated secret is picked up. A reload starts the server again when a file a value is read from changes. A name must not be empty or hold `=`. |
 | `url` | streamable-http, sse | string (URL) | — (required) | The upstream endpoint. Goes through the egress/SSRF guard. |
 | `tls` | streamable-http, sse (`https://`) | table | unset | This upstream's TLS profile, over `[gateway.upstream_tls]`: see [TLS towards upstreams](#gatewayupstream_tls-and-servertls--tls-towards-upstreams). |
@@ -1543,7 +1562,7 @@ Struct: `ServerConfig`. At least one is required.
 | `tools` | all | array of globs | unset = all (subject to `deny`) | Allowlist: only these tools are exposed/callable (deny-by-default once set). A name another server offers too is listed and called from the first in config order: see [Tool names](#tool-names). |
 | `deny` | all | array of globs | `[]` | Glob denies (e.g. `delete_*`); deny wins over allow. |
 | `profile` | all | string | unset | Inherit allow/deny from `[profile.<name>]` (see resolution rule above). |
-| `prefix` | all | string | the server's `id` | With `[gateway] tool_namespace = "prefix"`, what its tools' listed names start with, before `__`: letters, digits, `_`, `-` and `.`. Unused, and warned about, while `tool_namespace` is off. See [Tool names](#tool-names). |
+| `prefix` | all | string | the server's `id`, with `_` for each character a tool name may not hold | With `[gateway] tool_namespace = "prefix"`, the default, what its tools' listed names start with, before `__`: letters, digits, `_`, `-` and `.`. Unused, and warned about, while `tool_namespace` is off. See [Tool names](#tool-names). |
 | `filter_path` | all | string (path) | unset | Filter mode (`mcpdef filter`): the path, at the proxy in front, under which the proxy routes requests to this server, such as `/github`. A request is this server's when its path is this one or below it, by whole segments, the longest that fits winning; `/` takes any path. It must start with `/`, with no query, and hold no `.` or `..` segment, `//`, `\`, or escaped `/`, `\` or `.`; two servers may not share one. Unset, filter mode routes nothing here. Unused by the gateway in the path. See [OPERATIONS.md § Filter mode](./OPERATIONS.md#filter-mode-behind-a-proxy-that-routes). |
 | `max_inflight` | all | int ≥ 1 | `16`; `1` for `wasm` and `wasm-component` | The most calls that may wait on this upstream at once. A call over the cap waits for a slot, and the wait counts against `upstream_timeout_ms`; nothing is refused. (`[gateway] max_inflight` is different: it sheds excess HTTP requests with a `503`.) On a Streamable-HTTP upstream this many calls POST at once. On stdio and the SSE bridge they share the one connection: each goes out under its own request id, and each reply is routed back to its call, in whatever order replies arrive. A wasm module runs one call at a time whatever this says. |
 | `resources` | all | array of [URI patterns](#resource-uri-patterns) | unset = none | Resource allowlist: the URIs a `resources/read` may name, and the resources `resources/list` shows. Unset or empty exposes none of this server's resources. |
@@ -1686,7 +1705,7 @@ Every subcommand that reads config takes `--config <file>` (default `mcpdef.toml
 | `mcpdef import` | `--from <client>` (repeatable), `--out <path>`, `--force`, `--listen <addr>` (default `127.0.0.1:7878`), `--project-servers` | Print the config that fronts the MCP servers this machine's clients already run, or write it to `--out` (`--force` replaces a file that is there). The servers are read from Claude Code's `.mcp.json` and `~/.claude.json` (its user servers, and this directory's), Claude Desktop's config, Cursor's `.cursor/mcp.json` and `~/.cursor/mcp.json`, VS Code's `.vscode/mcp.json` and Codex's `~/.codex/config.toml`. None of them is changed. `--from claude-code`, `claude-desktop`, `cursor`, `vscode` or `codex` reads only that client's. **What the config does:** each server's tools, resources and prompts are all let through, every call is audited, and `[gateway.inspect] mode = "warn"`. **How it is built:** a server several clients run, under any name, is fronted once, and a different server under a name already taken gets the client's name after it. **Values:** a variable the client fills in becomes `{ env = "NAME" }`: Claude Code's `${NAME}`, `${env:NAME}` in Cursor and VS Code, and Codex's `bearer_token_env_var` and `env_http_headers`. A value written in the client is written in the config. The file is always made `0600`. **The directory's own files:** a server only `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json` here names is fronted when a client was told to run it here: Claude Code's approval for the directory, in `~/.claude.json` or the user's `~/.claude/settings.json`, and never a file in the directory itself. MCPdef cannot see that Cursor or VS Code was told to, so theirs are listed as not fronted. `--project-servers` fronts them all, each with a note to read what it runs first. **Not fronted:** an entry that is MCPdef itself is listed as not fronted, as is one the client has turned off. MCPdef itself is an entry that runs `mcpdef` (`mcpdef.exe`) or the `mancube/mcpdef` image under `docker run` or `podman run`, and one whose URL reaches `--listen`: at its host; at a loopback or the unspecified address, for a listener on loopback or on every address; and at this machine's name or one of its addresses, such as its LAN address, for a listener on every address (`0.0.0.0`, `[::]`). An address is this machine's when a socket can be bound to it, which sends nothing. A name that reaches this machine only through DNS is not recognized; written as its address, it is. **Comments:** what the gateway cannot do as the client did is said in a comment above the server, such as a working directory, a second header, or a VS Code `${input:…}`. What a client's file holds is written there with its control characters escaped, so that none starts TOML of its own. |
 | `mcpdef bridge <url>` | `--ca <pem>` (repeatable), `--cert <pem> --key <pem>` (together), `--token-file <file>`, `--spec auto\|2025-11-25\|2026-07-28` (default `auto`), `--audit <path>`, `--state-dir <dir>`, `--print-config` | Bridge a stdio client to a remote MCPdef, or to any Streamable-HTTP MCP endpoint, for a client that cannot use a private CA, a client certificate or a token itself: the client launches it as its stdio server. It is the gateway with that one upstream (`--print-config` prints the config it runs, which is a valid file for `run`), and governance passes through: every tool, resource, resource template and prompt the remote end offers is offered, and the remote end decides. The key and the token are read from their files when needed and never printed. The ledger and state default under `~/.mcpdef/bridge/`, never the working directory a client launched it from; with no `HOME`, give `--audit` and `--state-dir`. |
 | `mcpdef connect <client>` | `--write`, `--replace` (with `--write`), `--file <path>`, `--url <url>`, `--name <name>` (default `mcpdef`), `--token-env <VAR>`, `--token-file <file>`, `--cert <pem> --key <pem>` (together) | Print the entry an MCP client needs to reach this gateway, in that client's own format: `claude-code` (`.mcp.json`, and the `claude mcp add` line for every project), `claude-desktop`, `cursor` (`~/.cursor/mcp.json`), `vscode` (`.vscode/mcp.json`, under `servers`), `codex` (`~/.codex/config.toml`) or `generic`. It carries the URL; a token by the variable that holds it, never its value; and how that client trusts the gateway's local CA. Claude Desktop, whose file runs only commands, and any client given `--cert`/`--key`, gets a `mcpdef bridge` entry instead. With `--write` it merges the entry into that file and keeps a `.bak` of what was there; run again, it writes nothing and the backup is kept. A file it cannot read as plain JSON, such as VS Code's with comments, is left as it is, and the entry is to be added by hand. JSON is written back with its keys in order; Codex's TOML keeps its comments and layout. With `--replace` as well, each server in that file that the gateway fronts is taken out of it, so that the client reaches it through the gateway only. Fronted means the same command with the same variables, or the same URL with the same credentials: the same command with another token is another server, and stays. The `.bak` keeps what was taken out, as private as the file was, and the output names it. A fronted server the client also has in another file it reads is named too, to take out there. |
-| `mcpdef call <tool>` | `--args <json-object>` (default `{}`), `--json`, `--profile` | One-shot governed tool call: allowlist/profile/pin/rate-limit gates + audit apply; RBAC does not (no bearer on this trusted local path). Exits non-zero on a denial or tool error. |
+| `mcpdef call <tool>` | `--args <json-object>` (default `{}`), `--json`, `--profile` | One-shot governed tool call, of the tool `tools/list` gives that name (`github__list_issues` by default, see [Tool names](#tool-names)): allowlist/profile/pin/rate-limit gates + audit apply; RBAC does not (no bearer on this trusted local path). Exits non-zero on a denial or tool error. |
 | `mcpdef hook` | `--client claude-code` (the default) or `codex`, `--bundle-trust <jwks>` | Judge one MCP tool call as the `PreToolUse` hook of Claude Code, or of Codex with `--client codex`, with no proxy in the path: the event on standard input. The config's allowlists, profile and policy rules judge the call's arguments as a gateway's would, and the decision goes to its ledger, marked `hook`: a write that fails is logged and leaves the decision as it was, and a call refused because the config does not read has no record. A refusal exits `2`, which blocks the call, with why on standard error and as a `deny` answer on standard output; an allowed call gets no answer and exits `0`, so the client goes on as it would. A tool that is no MCP tool is not MCPdef's: no answer, no record. Fail closed: a server the config does not name, or a config that does not read, refuses the call, and an event or command line that does not read, or a panic, exits `2`. Relative paths in the config are read from its directory. `--bundle-trust`, or `MCPDEF_BUNDLE_TRUST`, holds it to the signed bundle beside the config as on `run`: each call's hook reads the config afresh, so at each call a config that bundle does not hold refuses the call as `bundle-unverified`, and one older than the floor as `bundle-older`, with no record. A bundle carried in raises the floor at the first call it judges; where the floor cannot be raised, the call is refused. The keys' path is read from where the hook runs, as the config's is. See [OPERATIONS.md § Hook mode](./OPERATIONS.md#hook-mode-no-proxy-in-the-path). |
 | `mcpdef hook install` | `--client claude-code` (the default) or `codex`, `--timeout <secs>` (default 10, 1–600), `--write`, `--file <path>` (with `--write`), `--bundle-trust <jwks>` | Print the hook a client needs to ask MCPdef before each MCP tool call: a `PreToolUse` matcher group for `mcp__.*` that runs this `mcpdef`, with the config's absolute path, and a `timeout`, so that a hook that hangs holds a call for seconds rather than the clients' default of ten minutes. For Claude Code it carries `"onFailure": "block"`, so that a hook that fails refuses the call; Codex has no such setting, and goes on with a call whose hook failed. A Codex hook carries `commandWindows` too, the line `cmd.exe` reads on Windows; a path `cmd.exe` would expand even in quotes (`%`, `!`) gets none, and on Windows no hook. Codex runs a new hook only once it is trusted in `/hooks`. `--write` merges it into the project's `.claude/settings.local.json` (Claude Code) or `.codex/hooks.json` (Codex), or the file `--file` names, keeping a `.bak` as private as the file, every other hook there, and nothing of an earlier `mcpdef hook` (`mcpdef.exe` on Windows). With `--bundle-trust`, the hook it writes runs `mcpdef hook --bundle-trust` with the keys' absolute path, and only once the bundle beside the config holds it at a revision no lower than the floor: a hook that would refuse every call is not written. |
 | `mcpdef filter` | `--bundle-trust <jwks>` | Answer the checks of a proxy that routes MCP requests itself, as Envoy's `ext_authz` filter makes them over HTTP, on `[gateway.filter] listen`: each request is judged by the server its path names (`filter_path`), by the gates a gateway's request meets that a request alone can be judged by, and each decision goes to the config's ledger, marked `hook = "ext_authz"`. A `200` lets the request through; a refusal is a `403` with a JSON-RPC error, which the proxy hands the client. Opens no upstream. Refuses to start with no `filter_path`, or with `[gateway.auth]` taking client certificates. `--bundle-trust`, or `MCPDEF_BUNDLE_TRUST`, holds it to the signed bundle beside the config as on `run`: it reads its config once, as it starts, and a config that bundle does not hold, or one older than the floor, stops the start. The ready line names the revision. See [OPERATIONS.md § Filter mode](./OPERATIONS.md#filter-mode-behind-a-proxy-that-routes). |
@@ -1714,22 +1733,36 @@ Every subcommand that reads config takes `--config <file>` (default `mcpdef.toml
 | `mcpdef tls revoke <serial \| file>` | — | Revoke a certificate the local CA issued, by the serial `tls issue` printed (as `openssl x509 -noout -serial` prints it too) or by its file: it goes in `<state_dir>/tls/ca.crl`, written from `revoked.json` beside it. A gateway whose `crl` names it refuses the certificate from its next reload, on connections already open as well. Revoking it again changes nothing. |
 | `mcpdef pin` | — | Pin the current tool definitions of all upstreams as approved (writes `[gateway] pins`; overwrites — this is the re-approval command). Each pin keeps the definition with its hash, so the next drift is graded. A running gateway reads it at its next reload (`kill -HUP`). |
 | `mcpdef diff-tools` | — | Diff current tool definitions against the pin store (read-only). A changed tool is printed with its grade and its changes, a line each: `~ changed, info: within [gateway] pin_accept, the gateway pins it again`, or `~ CHANGED, breaking (held: possible rug-pull)`. Exit non-zero if any changed tool is one the gateway holds: graded worse than `[gateway] pin_accept`, or ungraded. |
+| `mcpdef conform <url>`, `mcpdef conform -- <command…>`, `mcpdef conform --server <id>` | `--config <file>`, with `--server` alone (default `mcpdef.toml`); `--timeout <seconds>` (default `10`); `--format table\|json` (default `table`); `--require <check>`, again or comma-separated, each a check's id or a group's, `revision.*`, `session.*`, `tools.*` or `errors.*` | Probe an MCP server over HTTP, the one `<command…>` starts over stdio, or the `[[server]]` of the config whose id is `<id>`, opened as the gateway opens it, with its `[server.env]`, its `[server.auth]` credentials and its TLS profile: calling none of its tools, it says the revisions it speaks, how it opens and how its session ends, its tools' digests and hygiene, and how it refuses what it does not serve. Prints a line for each check, or with `--format json` the whole report, on standard output whatever it finds, each secret a URL holds and each argument of a command with a credential's shape masked. Exits `1` when the server answered nothing, or a check `--require` names did not pass, and `2` for a `--require` that names no check. A `wasm` or `wasm-component` server is refused. See [OPERATIONS.md § Probing a server before fronting it](./OPERATIONS.md#probing-a-server-before-fronting-it). |
 | `mcpdef version` | — | Print the version and the MCP revisions this build speaks. |
 
 ## Data formats & compatibility
 
-There is no `format_version` field in any of these files yet (pre-1.0); the
-shapes below are what `mcpdef 0.1.0` reads and writes.
+Each file below that MCPdef keeps for itself says its format, and one of a
+format newer than this release reads is refused by it, with an error that names
+it: [STABILITY.md § Formats](./STABILITY.md#formats) lists them, and says what
+1.0 keeps of each. A file that says none, as each did up to 0.6.0, is format 1.
 
 - **Audit ledger** (`[gateway] audit`): JSON Lines, one `Record` per line
   (`mcpdef-audit::Record`): `seq`, `ts_unix_ms`, `agent`, `server`, `method?`,
   `tool?`, `decision` (`"allow"`/`"deny"`), `rule?`, `latency_ms`, `prev_hash`,
-  `hash`. A `rule` on an allowed record says why it stands out:
+  `hash`. The first record of a ledger 0.7.0 or later began says its format
+  and nothing else, as `agent = "mcpdef"`, `server = "(ledger)"`,
+  `method = "format"`, `decision = "allow"`, `kind = "ledger"` and
+  `ledger_format = 1`: it chains to `GENESIS` and is hashed as any record is.
+  A ledger without one, as each 0.6.0 and before began, is format 1, and
+  goes on without one. A ledger whose `ledger_format` is newer than this
+  release reads is refused by every command and listener that reads it, and
+  written to by none. A `rule` on an allowed record says why it stands out:
   `input-required` for a request the server answered with an interim result
   ([WIRE.md](./WIRE.md#status)), `tls-verify-disabled` for a connection opened
-  without checking the upstream's certificate. Later members are optional and
-  absent from a plain governed call:
-  - `kind?`: `admin`, `reload` or `upstream`; absent means a call;
+  without checking the upstream's certificate, `idle` for a per-caller
+  server's instance stopped for serving no request for its `idle_ms`
+  (`method = "stop"`). Later members are optional and absent from a plain
+  governed call:
+  - `kind?`: `admin`, `reload` or `upstream`, or `ledger` for the record that
+    says the ledger's format; absent means a call;
+  - `ledger_format?`: on that record, the ledger's format;
   - `uri?`: the resource URI a request named;
   - `transforms?`: the transform rules that fired, by name;
   - `actor?`: a second identity besides `agent`, such as the console user behind
@@ -1754,6 +1787,11 @@ shapes below are what `mcpdef 0.1.0` reads and writes.
     or `codex` for a client's hook (`mcpdef hook`), `ext_authz` for a
     proxy's check (`mcpdef filter`). The call went to its server without the
     gateway, so the record says what MCPdef decided, not that the call ran;
+  - `instance?`: on a request a per-caller server served (`isolation =
+    "per-caller"`), and on the record of one of its instances opening, going
+    down or being stopped for being idle: which instance, the number the
+    gateway gave its connection, the same on each record of it while the
+    gateway runs;
   - `drift?`: how a tool's definition changed since it was pinned, as
     `{ "grade", "changes" }`, on a call refused as a `rug-pull` and on the
     record of a drift `[gateway] pin_accept` took (`kind = "upstream"`,
@@ -1797,10 +1835,13 @@ shapes below are what `mcpdef 0.1.0` reads and writes.
   holds it, `tool = "<hex sha-256>"` in a `[<server-id>]` table, still loads: a
   drift from it is held, ungraded, and approving it writes the definition. A
   pin whose `definition` does not hash to its `hash`, as when edited by hand, is
-  not graded against. Sorted deterministically so it diffs cleanly in version
-  control; written atomically (temp file + rename). The hash covers the tool's
-  governed fields only: `name`, `description`, `inputSchema`, `outputSchema`,
-  `annotations`, canonicalized with recursively sorted keys.
+  not graded against. From 0.7.0 the store's first line says its format,
+  `format = 1`, so no server's id may be `format`; a store from before then,
+  which has no such line, loads as format 1, and is written with it. Sorted
+  deterministically so it diffs cleanly in version control; written
+  atomically (temp file + rename). The hash covers the tool's governed fields
+  only: `name`, `description`, `inputSchema`, `outputSchema`, `annotations`,
+  canonicalized with recursively sorted keys.
 - **Policy bundle** (`mcpdef bundle sign`): one JSON object,
   `{ "mcpdef_bundle": 1, "revision", "issued_at", "config", "signature" }`.
   `config` is the config's text, `revision` an integer from 1 to 2^53 − 1,
@@ -1808,7 +1849,8 @@ shapes below are what `mcpdef 0.1.0` reads and writes.
   `{ "alg": "EdDSA", "kid", "sig" }`: `sig` is Ed25519 over the RFC 8785 (JCS)
   form of the object without `signature`, in lowercase hex, as a receipt's
   is. A bundle with any other member, one named twice, or another
-  `mcpdef_bundle`, is refused.
+  `mcpdef_bundle`, is refused; one whose `mcpdef_bundle` is newer than this
+  release reads is refused by it, whatever else it holds.
 - **Bundle beside the config** (`<config>.bundle`, as `mcpdef.toml.bundle`):
   the bundle `mcpdef bundle apply` put the config in place from, byte for
   byte. A gateway started with `--bundle-trust` runs the config only as it
@@ -1817,11 +1859,18 @@ shapes below are what `mcpdef 0.1.0` reads and writes.
   takes where it can open it, so it runs no apply half done: where it
   cannot, what it reads half done fails a check, and is refused.
 - **Bundle floor** (`<state_dir>/bundle.json`): the last revision the node
-  applied, `{ "revision", "config", "kid", "applied_at" }`, with `config` the
-  `sha256:<hex>` of that revision's config text. `mcpdef bundle apply` stops
-  at a floor that does not read. With none, it takes any revision. A gateway
-  started with `--bundle-trust` raises it to a revision above it that it
-  runs; one that does not read stops its start, and refuses a reload as
-  `invalid-config`.
+  applied, `{ "format", "revision", "config", "kid", "applied_at" }`, with
+  `config` the `sha256:<hex>` of that revision's config text. `format` is
+  `1`; a floor from before 0.7.0 has none, and is format 1. `mcpdef bundle
+  apply` stops at a floor that does not read. With none, it takes any
+  revision. A gateway started with `--bundle-trust` raises it to a revision
+  above it that it runs; one that does not read stops its start, and refuses
+  a reload as `invalid-config`.
+- **Revocation list** (`<state_dir>/tls/revoked.json`): what the local CA
+  revoked, `{ "format", "number", "revoked": [{ "serial", "at" }] }`: the
+  last CRL's number, and each serial, in upper-case hex, with when it was
+  revoked, in seconds since the epoch. The CRL, `ca.crl` beside it, is
+  written from it. `format` is `1`; a list from before 0.7.0 has none, and
+  is format 1.
 - **JWKS** (`[gateway.auth] jwks`): a standard JWKS JSON document; keys must
   carry `kid` and be RSA or EC (RS256/384/512, PS256, ES256/384).

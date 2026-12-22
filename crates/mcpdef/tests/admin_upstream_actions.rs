@@ -142,7 +142,7 @@ fn admin_records(dir: &Path, action: &str) -> Vec<Seen> {
 /// Waits until the pid tool answers something other than `before`.
 async fn new_process(gw: &Gateway, before: &str) -> String {
     for _ in 0..200 {
-        let (pid, refused) = call(gw, "pid").await;
+        let (pid, refused) = call(gw, "a__pid").await;
         if !refused && pid != before {
             return pid;
         }
@@ -220,7 +220,7 @@ async fn an_operator_tests_restarts_and_approves_drift_and_a_viewer_may_not() {
     assert!(tested["latency_ms"].is_u64(), "{tested}");
 
     // A restart starts it as a new process.
-    let (first, _) = call(&gw, "pid").await;
+    let (first, _) = call(&gw, "a__pid").await;
     let (status, asked) = send(post(&alice, url("restart"), None)).await;
     assert_eq!((status, asked), (202, json!({ "restarting": "a" })));
     let second = new_process(&gw, &first).await;
@@ -229,7 +229,7 @@ async fn an_operator_tests_restarts_and_approves_drift_and_a_viewer_may_not() {
 
     // The drifted tool is refused until it is approved, and then served. An
     // approval names each tool with the hash of the definition it was shown.
-    let (refusal, refused) = call(&gw, "fetch").await;
+    let (refusal, refused) = call(&gw, "a__fetch").await;
     assert!(refused, "{refusal}");
     let shown = |tools: &Value, name: &str| {
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
@@ -273,12 +273,12 @@ async fn an_operator_tests_restarts_and_approves_drift_and_a_viewer_may_not() {
              is {offered} now. Look at it again"
         )
     );
-    assert!(call(&gw, "fetch").await.1, "still refused");
+    assert!(call(&gw, "a__fetch").await.1, "still refused");
 
     // What it offers, shown and approved: served.
     let (status, approved) = send(post(&alice, url("pins"), approve(&offered))).await;
     assert_eq!((status, approved), (200, json!({ "approved": ["fetch"] })));
-    let (answer, refused) = call(&gw, "fetch").await;
+    let (answer, refused) = call(&gw, "a__fetch").await;
     assert!(!refused, "{answer}");
     let (_, listed) = send(alice.get(url("tools"))).await;
     assert_eq!(listed[1]["pin"], "pinned", "{listed}");
@@ -294,10 +294,10 @@ async fn an_operator_tests_restarts_and_approves_drift_and_a_viewer_may_not() {
         .header("content-type", "application/json")
         .body("{}");
     assert_eq!(send(reload).await.0, 200);
-    assert!(!call(&gw, "fetch").await.1);
+    assert!(!call(&gw, "a__fetch").await.1);
     assert_eq!(send(post(&alice, url("restart"), None)).await.0, 202);
     new_process(&gw, &third).await;
-    assert!(!call(&gw, "fetch").await.1);
+    assert!(!call(&gw, "a__fetch").await.1);
 
     // Each action recorded with its caller.
     assert_eq!(admin_records(dir.path(), "test")[1].4, alices);

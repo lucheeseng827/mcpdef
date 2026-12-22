@@ -47,8 +47,14 @@ docker compose logs -f mcpdef           # "mcpdef X.Y.Z ready Â· N upstream(s) Â
   that user (`sudo chown 65532:65532 <dir>`).
 
 Upgrade: bump the `image:` tag in `compose.yaml` (a release's tag is its version
-with a `v`: `v0.6.0`), `docker compose pull && docker compose up -d`.
-State (the ledger) survives.
+with a `v`: `v0.7.0`), `docker compose pull && docker compose up -d`.
+State (the ledger) survives. Read the release's **Upgrading** notes in the
+[changelog](../CHANGELOG.md) first. From 0.6.0 or before, tool names change: a
+config that sets no `[gateway] tool_namespace` lists each tool as
+`<server>__<tool>` from 0.7.0, such as `github__list_issues`, and a call to the
+bare name is refused. Set `tool_namespace = "off"` before upgrading to keep the
+bare names, or move your clients to the prefixed ones. Hook and filter mode
+judge the client's own names, as before.
 
 Secrets and certificates on a VM:
 
@@ -640,6 +646,150 @@ and with `--url` when the client reaches the gateway by another address than
 the config listens on. A client that cannot present a certificate, or trust a
 private CA, runs `mcpdef bridge <url>` as its stdio server instead, which does
 both for it; Claude Desktop's entry is one.
+
+## A dagron workflow's tool calls
+
+[dagron](https://github.com/lucheeseng827/dagron) runs an MCP tool call as a
+task of a workflow, with its `dagron-step-mcp` step. Given
+`DAGRON_MCP_STEP_GATEWAY`, the step sends the call to a gateway instead of
+starting the server itself ([dagron's
+docs](https://github.com/lucheeseng827/dagron/blob/main/docs/MCP.md)), so
+each call a workflow makes is judged and recorded as any client's is. Here
+the gateway fronts dagron's own MCP server, `dagron-mcp`. A workflow's steps
+may read dagron's workflows and runs, and run a workflow dagron stores. They
+may not hand dagron a workflow to run.
+
+**The gateway.**
+
+<!-- recipe: dagron/mcpdef.toml -->
+```toml
+[gateway]
+listen = "127.0.0.1:7878"
+audit  = "/var/lib/mcpdef/audit.log"
+tool_namespace = "prefix"
+
+[gateway.auth]
+enabled = true
+methods = ["key"]
+
+[[role]]
+name   = "dagron-steps"
+grants = ["dagron:*"]
+
+# From `mcpdef keys create --name dagron-steps --role dagron-steps`.
+[[key]]
+name   = "dagron-steps"
+sha256 = "<the key's SHA-256, as keys create prints it>"
+roles  = ["dagron-steps"]
+
+[[server]]
+id        = "dagron"
+transport = "stdio"
+command   = ["dagron-mcp"]
+tools = [
+  "dagron_list_workflows", "dagron_get_workflow",
+  "dagron_list_runs", "dagron_get_run",
+  "dagron_run_workflow",
+]
+deny = ["dagron_submit_run", "dagron_create_workflow", "dagron_update_workflow"]
+
+[server.env]
+DAGRON_API_URL   = "http://127.0.0.1:8080"
+DAGRON_MCP_TOKEN = { file = "/run/secrets/dagron-token" }
+```
+
+- **What a step may call.** `tools` lets a step read workflows and runs, and
+  run a stored workflow by its id. `deny` names the three tools that take a
+  workflow's spec: a step that could hand dagron a spec could run any command
+  a task can. A deny is judged before `tools`, so it holds if `tools` is
+  later widened to `dagron_*`. A denied call never reaches `dagron-mcp`.
+- **dagron's token.** `dagron-mcp` reaches dagron's API with a token of its
+  own, read from a file, such as a mounted secret, each time the server
+  starts ([Secrets](./CONFIG.md#secrets)). No other server is given it.
+- **The steps' key.** `mcpdef keys create --name dagron-steps --role
+  dagron-steps` prints the key once, with the `[[key]]` table for the config.
+  Hand the key to dagron's engine as the secret `MCPDEF_KEY`: as
+  `DAGRON_SECRET_MCPDEF_KEY` in the engine's environment, or as a file of that
+  name in its `DAGRON_SECRETS_DIR`.
+
+**The workflow.** Each step calls through the gateway, with the steps' key:
+
+<!-- recipe: dagron/ask-dagron.yaml -->
+```yaml
+name: ask-dagron
+parameters:
+  report: ""   # the id of a workflow dagron stores
+tasks:
+  - name: workflows
+    command: ["dagron-step-mcp"]
+    env:
+      - { name: DAGRON_MCP_STEP_GATEWAY, value: "127.0.0.1:7878" }
+      - { name: DAGRON_MCP_STEP_GATEWAY_TOKEN, value_from: { secret: MCPDEF_KEY } }
+      - { name: DAGRON_MCP_STEP_TIMEOUT_SECS, value: "20" }
+      - { name: DAGRON_MCP_STEP_TOOL, value: "dagron__dagron_list_workflows" }
+  - name: report
+    depends_on: [workflows]
+    command: ["dagron-step-mcp"]
+    env:
+      - { name: DAGRON_MCP_STEP_GATEWAY, value: "127.0.0.1:7878" }
+      - { name: DAGRON_MCP_STEP_GATEWAY_TOKEN, value_from: { secret: MCPDEF_KEY } }
+      - { name: DAGRON_MCP_STEP_TIMEOUT_SECS, value: "20" }
+      - { name: DAGRON_MCP_STEP_TOOL, value: "dagron__dagron_run_workflow" }
+      - { name: DAGRON_MCP_STEP_ARGS, value: '{"workflow_id": "{{ report }}"}' }
+```
+
+- **Tool names.** A step names a tool as MCPdef lists it,
+  `dagron__dagron_list_workflows` ([Tool names](./CONFIG.md#tool-names)). The
+  config and the ledger name it as `dagron-mcp` does. The config sets
+  `tool_namespace = "prefix"`, the default from 0.7.0, so a gateway before
+  0.7.0 lists the same names.
+- **Running it.** Submit it with `report` set to a stored workflow's id:
+  `"parameters": {"report": "<id>"}` beside its `yaml` in `POST /api/runs`.
+  The `workflows` task's output is dagron's list of workflows, and the
+  `report` task's is the run it started.
+- **Time.** dagron gives a task 25 s unless the task sets `timeout_secs`.
+  `DAGRON_MCP_STEP_TIMEOUT_SECS` keeps the step's own deadline, 300 s by
+  default, inside that; the step warns when it is not.
+- **Where the gateway runs.** The step speaks plain HTTP and sends the key on
+  each request. Run the gateway where only the engine's tasks reach it: on
+  the engine's host, or beside it in its pod.
+
+**The ledger.** Each call is one record, under the steps' key:
+
+```console
+$ jq -c 'select(.method == "tools/call") | {agent, tool, decision}' /var/lib/mcpdef/audit.log
+{"agent":"key:dagron-steps","tool":"dagron_list_workflows","decision":"allow"}
+{"agent":"key:dagron-steps","tool":"dagron_run_workflow","decision":"allow"}
+```
+
+`mcpdef audit verify --path /var/lib/mcpdef/audit.log` checks the chain.
+
+**A call the gateway refuses.** A step that names a denied tool fails, and
+says why:
+
+<!-- recipe: dagron/submit-a-spec.yaml -->
+```yaml
+name: submit-a-spec
+tasks:
+  - name: submit
+    command: ["dagron-step-mcp"]
+    env:
+      - { name: DAGRON_MCP_STEP_GATEWAY, value: "127.0.0.1:7878" }
+      - { name: DAGRON_MCP_STEP_GATEWAY_TOKEN, value_from: { secret: MCPDEF_KEY } }
+      - { name: DAGRON_MCP_STEP_TIMEOUT_SECS, value: "20" }
+      - { name: DAGRON_MCP_STEP_TOOL, value: "dagron__dagron_submit_run" }
+      - { name: DAGRON_MCP_STEP_ARGS, value: '{"yaml": "name: handed-over\ntasks: [{name: any, command: [id]}]"}' }
+```
+
+```text
+Error: the MCP tool "dagron__dagron_submit_run" reported an error: MCPdef denied: tool 'dagron_submit_run' matches deny pattern 'dagron_submit_run' for 'dagron'
+```
+
+The ledger records the `deny` under the steps' key, with the rule that made
+it, `deny-glob`. `dagron-mcp` is never sent the call, so dagron runs nothing
+it would have been handed. To dagron the task failed as any task fails, so
+its retries apply as [its docs](https://github.com/lucheeseng827/dagron/blob/main/docs/MCP.md#calling-through-a-gateway)
+say, and each retry is refused and recorded in turn.
 
 ## Checking a deployment
 

@@ -9,6 +9,290 @@ MCP spec revision(s) it supports (see [docs/WIRE.md](./docs/WIRE.md)).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+The release that writes down what 1.0 keeps. [docs/STABILITY.md](./docs/STABILITY.md) says what
+1.0's version number covers, from the config and the ledger's record to the CLI, the admin API
+and the wire behaviour [docs/WIRE.md](./docs/WIRE.md) documents, and what it does not. Each file
+MCPdef keeps says its format once 0.7.0 begins or writes it, and one of a newer format than it
+knows is refused by it, not misread. A default it would be breaking to change after 1.0 is
+changed now: each tool is listed, and called, with its server's prefix.
+
+A server that keeps state can be given an upstream for each caller, `isolation = "per-caller"`:
+a process, or an HTTP session, opened by the caller's first request, at most `max_instances` at
+once and stopped once idle, so that what one agent leaves in it, a browser's pages and sign-ins
+say, no other agent's request reaches. Over HTTP that holds as far as the server keeps each
+session's state apart. `mcpdef conform` probes an MCP server, over stdio or
+HTTP, calling none of its tools: which revisions it speaks, how its session opens and ends, each
+tool's digest and hygiene, and how it refuses what it does not serve, with `--format json` and
+`--require` for CI. A recipe in [docs/DEPLOY.md](./docs/DEPLOY.md#a-dagron-workflows-tool-calls)
+puts a dagron workflow's tool calls through the gateway and into its ledger.
+
+A reload takes what it takes from the client keys before it applies anything else, a refused
+read's URI is cut to 2,048 bytes in its record, and a 2025-11-25 server that may ask for its
+client's roots hears when they change. Two security fixes concern 0.4.0 to 0.6.0 as well: a 2024-11-05 bridge's
+messages, and the credentials they carry, go to the stream's own origin alone, and a request to
+the admin listener can no longer abort the gateway. serde_json moves to 1.0.157, past three advisories, one of which lets a crafted
+document overflow the stack of the thread parsing it, and the WASM sandbox to Wasmtime 36.0.25,
+past sixteen.
+
+The performance bar's headline row was measured with this release's code beside 0.6.0, in four
+sessions on one day. The two met it, or went over it, together, and in the quietest each met it
+in every run. [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#070s-code-beside-060) has the numbers.
+A call to a per-caller server was measured beside a shared one: it costs 43–83 µs more at the
+median, and is not held to the bar.
+
+A 0.6.0 config runs as before in all but three ways, the first three below: its tools are
+listed and called by new names, `<server>__<tool>`, unless it sets `tool_namespace = "off"`; an
+`sse` upstream whose stream names another origin to post to does not open; and a server whose
+id is `format` stops the start. 0.6.0 verifies, reads and appends to a ledger 0.7.0 began, and
+going back to 0.6.0 takes the `format` line out of the pin store and the bundle floor. What to
+know before upgrading is below.
+
+### Upgrading
+
+- **Each tool is listed, and called, with its server's prefix: `<server>__<tool>`.**
+  `[gateway] tool_namespace` is `prefix` by default, where it was `off`, so a config that sets
+  none, as 0.6.0's do, lists `github`'s `list_issues` as `github__list_issues`, and a single
+  server's tools too. An agent prompted with a tool's bare name needs the prefixed one, and so
+  does `mcpdef call`, or set `tool_namespace = "off"` for the names as each server gives them,
+  as before. A server's `prefix` is used where it has one, and its id otherwise. Allowlists,
+  `[[policy]]` rules, roles, profiles, pins, the ledger, receipts and spans name each tool as its
+  server does, as before. Hook and filter mode judge the client's own names, which MCPdef does
+  not list, as before. Under `strict`, a listed name longer than 50 characters now stops the
+  start, as it did with `prefix`, and a name two servers give no longer does: each is listed
+  apart.
+- **An `sse` upstream must name its own origin to post to.** A 2024-11-05 bridge whose stream
+  names a URL of another scheme, host or port to post each message to is refused, and does not
+  open: serve the stream, and the URL it posts to, at one origin. See **Security**.
+- **No server's id may be `format`**, the name the pin store says its format under: a config
+  that has one does not start. Rename it, in the config and in the pin store, before upgrading.
+- **A new ledger's first record says its format**: `kind = "ledger"`, `method = "format"` and
+  `ledger_format = 1`, at `seq` 0, so the first call a new ledger records is `seq` 1. A reader
+  that counts a ledger's records, or takes its first to be a call, counts this one too; one that
+  goes by `kind` or `method` can pass over it, as MCPdef's receipts and spans do. A ledger begun
+  before 0.7.0 is not given one. 0.6.0 verifies, reads and appends to a ledger 0.7.0 began.
+- **The pin store says its format in its first line**, `format = 1`, once 0.7.0 writes it, and
+  0.6.0 does not load such a store: to go back to 0.6.0, take that line out.
+- **The bundle floor says its format**, `"format": 1`, once 0.7.0 raises it, and 0.6.0 refuses
+  such a floor, saying to remove it, which would let a bundle of any revision in. To go back to
+  0.6.0, take out the `format` line and keep the rest. `revoked.json` says its format as well;
+  0.6.0 reads it, and leaves the line out when it writes it again.
+
+### Security
+
+- **A 2024-11-05 bridge's messages, and the credentials they carry, go to its own origin
+  alone.** The bridge's stream names the URL each message is posted to, and MCPdef posted to
+  whatever URL it named, wherever the egress policy let it: a server on HTTPS could name a host
+  on a private network over plain HTTP, and each message went there in the clear, with the
+  `[server.auth]` credentials that 0.4.0 to 0.6.0 add to it. MCPdef now posts only to the
+  stream's own scheme, host and port, and refuses a stream that names another before anything
+  is sent there. `mcpdef conform --server` opens an `sse` server as the gateway does, and so
+  holds to it too.
+- **A request to the admin listener can no longer abort the gateway.** The listener reads the
+  `Origin` of a request that changes something, to check it comes from the console's own
+  origin. It read it with url 2.5.8, which RUSTSEC-2026-0592, published on 2026-11-20, covers:
+  reading the origin of a `blob:` URL nested in others went one call deeper for each. Anyone
+  who could connect to the listener could send, before signing in, an `Origin` of some 50 KB of
+  nested `blob:` URLs, which overflowed the stack and aborted the process. 0.4.0 to 0.6.0 are
+  affected. On url 2.5.9 such an origin is opaque, and the request is refused as cross-origin.
+- **The WASM sandbox runs on Wasmtime 36.0.25.** 0.6.0 shipped 36.0.19, which sixteen advisories
+  cover. Anyone who runs a server they do not trust in the sandbox should upgrade. Nine,
+  published on 2026-12-04, are fixed in 36.0.24:
+  - RUSTSEC-2026-0634 and RUSTSEC-2026-0637: Cranelift, which compiles the guest, could wrap
+    stack offsets in a very large function, and overflow jump offsets at the ends of their
+    ranges;
+  - RUSTSEC-2026-0633: instantiating a module a component does not export could corrupt memory;
+  - RUSTSEC-2026-0639: `memory.copy` and `memory.fill` had no Spectre guards;
+  - RUSTSEC-2026-0638 and RUSTSEC-2026-0648: a guest could run for longer than its fuel says,
+    through an optimization in Cranelift or lists of zero-sized types;
+  - RUSTSEC-2026-0642: a call entered again from another thread kept a stale stack limit;
+  - RUSTSEC-2026-0646: a component that instantiates itself with resources could panic the host;
+  - RUSTSEC-2026-0640: downcasting an owned GC root could return an invalid one. MCPdef builds
+    Wasmtime without its garbage collector.
+
+  Two, published on 2026-12-17, are fixed in 36.0.25:
+  - RUSTSEC-2026-0691: WebAssembly entered again on an async fiber got a fresh stack limit, so
+    a guest could abort the host;
+  - RUSTSEC-2026-0693: a garbage collection on another thread could corrupt the GC heap, which
+    MCPdef's build does not have.
+
+  The other five are fixed by 36.0.23:
+  - RUSTSEC-2026-0587 (2026-11-19, high): on Windows, a path component with a drive prefix could
+    escape WASI's filesystem sandbox. MCPdef gives a component no filesystem, so its sandbox
+    was not exposed;
+  - RUSTSEC-2026-0571 (2026-11-16): in WASI HTTP, empty body writes on HTTP/2 could grow the
+    heap without bound. MCPdef does not link WASI HTTP;
+  - RUSTSEC-2026-0566 (2026-11-16): empty writes to WASI's `AsyncWriteStream` could grow host
+    memory without bound;
+  - RUSTSEC-2026-0569 (2026-11-16): `Caller::get_module_export` panicked in a host function not
+    called from WebAssembly;
+  - RUSTSEC-2026-0424 (2026-10-29): passing borrowed resources from one component to another
+    used memory that nothing checked.
+
+  The whole Wasmtime family moves to 36.0.25 together, and Cranelift to 0.123.25, on the 36
+  LTS line, so neither the API nor the MSRV changes.
+- **rustix is 1.1.6.** It was on 1.1.4, which RUSTSEC-2026-0486, published on 2026-10-27,
+  marks unsound: its xattr functions marked unwritten bytes as initialized when given a
+  zero-length buffer. MCPdef's own code calls none of them.
+- **serde_json is 1.0.157.** It was on 1.0.150, which three advisories concern, each its own
+  bug:
+  - RUSTSEC-2026-0650: a crafted document using `$serde_json::private::RawValue` drives past
+    serde_json's 128-deep nesting guard and overflows the stack of the thread parsing it.
+    MCPdef parses JSON from its clients (after their token or certificate is checked, where
+    `[gateway.auth]` or mTLS is on), from its upstreams, and in the keys and bundles it is
+    given, so the depth guard is what stood between an untrusted document and the stack.
+  - RUSTSEC-2026-0649: deserializing a `RawValue` from a `serde_json::Map` skipped JSON
+    validation, so it could come to hold text that is not one valid JSON value. It is reached
+    through the `raw_value` feature, which `axum` turns on in this build.
+  - RUSTSEC-2026-0659: deserializing a map with a `bool` key from JSON text whose key begins
+    with a non-ASCII byte produced a non-UTF-8 error message (undefined behaviour). MCPdef
+    deserializes no such map.
+
+  1.0.157 fixes all three (0659 from 1.0.156).
+
+### Added
+
+- **An upstream for each caller: `[[server]] isolation = "per-caller"`.** A server so set
+  has an instance of its own for each caller, opened by the caller's first request that needs
+  it: for a stdio server a process, for a Streamable HTTP server a session, so that what one
+  caller leaves in it, a browser's pages and sign-ins say, no other caller's request reaches.
+  A caller is the subject of its token at the issuer that minted it, a client key's name among
+  them, else its client certificate's identity; a request neither names is refused such a
+  server, as `no-caller`. The server's own connection still lists, pins and scans its tools,
+  and is sent no caller's request.
+  - At most `max_instances` (16) are kept at once: a request of a caller with none, past it,
+    is refused as `max-instances`. One that serves no request for `idle_ms` (ten minutes) is
+    stopped, and an HTTP instance's session is then ended with a `DELETE`.
+  - Over HTTP, callers are kept apart in the sessions the server gives: an instance given no
+    session is refused, as `no-session`, and `validate` refuses a per-caller HTTP server with
+    `spec = "2026-07-28"`, which gives none. A server that keys its state on the credentials it
+    is sent, the same for every caller's session, keeps nothing apart, and MCPdef cannot tell:
+    give it a process per caller, over stdio.
+  - Each record of a request an instance served names it, in a new member, `instance`. Its
+    opening, its going down and its being stopped for being idle are records of their own,
+    under its caller (`method` = `up`, `down` or `stop`).
+  - `/api/v1/servers` gives a per-caller server's `instances`, and `/metrics` has
+    `mcpdef_upstream_instances` and `mcpdef_upstream_max_instances`.
+  - One that goes down is opened again by its caller's next request, and a restart, or a
+    reload that changes the server, opens new ones; a reload whose new settings do not open
+    leaves each caller's instance serving, as it leaves a shared server's connection.
+  - A list opens the caller's instances of each such server together, and waits on the
+    slowest to open, not on each in turn.
+
+  `shared`, the default, is as before. See [OPERATIONS.md § An upstream for each
+  caller](./docs/OPERATIONS.md#an-upstream-for-each-caller).
+- **`mcpdef conform`**: probe an MCP server, over stdio or HTTP, calling none of its tools. It
+  reports which revisions it speaks, 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25 asked for
+  by `initialize` and 2026-07-28 by `server/discover`, and what it answers a revision no server
+  speaks. It says whether it takes `initialize` or `_meta`, and over Streamable HTTP whether it
+  requires the session it gives, and whether a `DELETE` ends it: each session it is given, it
+  ends so once done with it. For each tool there is its digest, as `mcpdef pin` records it; its
+  schemas' keywords checked for the kind of value each takes; names it shares or that fall
+  outside 2025-11-25's charset; a missing description; and what its annotations claim, recorded,
+  not tested. And it says what the server answers a method it does not have and a request that
+  is not JSON-RPC 2.0. It never sends `tools/call`. Each check has an id and a status: it prints
+  a line for each, or with `--format json` the whole report, which STABILITY.md covers.
+  `--require` exits non-zero unless the checks it names pass: `--require
+  'revision.2025-11-25,tools.*'` in CI, say. `--server` probes a `[[server]]` of the config as
+  the gateway opens it, with its environment, its credentials and its TLS. A secret a URL holds,
+  or an argument of a command with a credential's shape, is masked in what it prints. See
+  [OPERATIONS.md § Probing a server before fronting
+  it](./docs/OPERATIONS.md#probing-a-server-before-fronting-it).
+- **What 1.0 keeps, written down**: [docs/STABILITY.md](./docs/STABILITY.md) says what 1.0's
+  semver covers (the config, the ledger's record and its exports, the pin store, the signed
+  bundle, the CLI's commands, flags and exit codes, the admin API, metric names, span names and
+  attributes, the JSON report `mcpdef conform` prints, and the wire behaviour `docs/WIRE.md`
+  documents) and what it does not (the crates' Rust APIs, the bench harness, log lines, the
+  console's look, what a command prints for people, and receipts, which follow a draft). A
+  change that breaks what is covered waits for 2.0.
+- **Each file MCPdef keeps says its format, and one of a newer format is refused by it**: the
+  ledger by its first record, the pin store, the bundle floor and the revocation list by a
+  `format`, and a signed bundle by its `mcpdef_bundle`, which is now read before anything else
+  in it. The error names the format, as `the ledger is format 2, and this MCPdef reads ledgers up
+  to format 1: a later release began it`, and nothing is read from the file, or written to it. A
+  file that says none, as each did up to 0.6.0, is format 1. 0.6.0's files are test fixtures, and
+  this release loads each. `/api/v1/audit?kind=ledger` finds the record that says the ledger's
+  format.
+- **A dagron workflow's tool calls, through the gateway**: a recipe in
+  [DEPLOY.md](./docs/DEPLOY.md#a-dagron-workflows-tool-calls) puts dagron's MCP server,
+  `dagron-mcp`, behind MCPdef, with a client key for the `dagron-step-mcp` steps of a
+  workflow. A step may read workflows and runs and run a stored workflow, and the tools that take
+  a workflow's spec are denied. Each call is a record under the steps' key, and a refused call
+  fails its task with MCPdef's reason.
+
+### Changed
+
+- **The image's signature is no longer a tag on Docker Hub.** It is attached to
+  the image's digest, so the tag list holds versions only. Checking one with
+  `cosign verify` needs cosign 3 or later. The signature tags of 0.6.0 and before are removed:
+  check those images with `cosign verify-attestation --type slsaprovenance1` instead.
+- **`mcpdef up` and `mcpdef import` write `tool_namespace = "prefix"`** into the config they
+  write, with what it does beside it, so the config says how its tools are named.
+- **A server's id that no tool name may start with is its prefix, with `_` for each character a
+  tool name may not hold**: `my server` lists its tools as `my_server__<tool>`. A tool name may
+  hold letters, digits, `_`, `-` and `.`. Such an id was an error with `prefix`; a `prefix` given
+  that no tool name may start with still is.
+- **`mcpdef bridge` lists the remote end's tools as the remote end lists them**: its config says
+  `tool_namespace = "off"`, so no `remote__` goes before each name.
+- **Hook and filter mode take nothing about the names `tools/list` would give as a reason to
+  refuse under `strict`**: a name two servers give, a name listed longer than 50 characters, a
+  prefix two servers share, or one nothing uses. They list no tools: a client calls each by its
+  own server's name. `mcpdef validate --strict`, `bundle sign` and `bundle apply` still check a
+  config as a gateway runs it.
+- **A reload takes what it takes from the client keys before it applies anything else**: a
+  key it no longer issues is refused, and a key it keeps loses each role it no longer gives it.
+  The listen streams opened with such a key end then, and the log says so as it happens. The
+  key opens nothing, or nothing a lost role granted, while the reload opens a server it adds,
+  which can take as long as `upstream_timeout_ms`, where it used to keep all it had until the
+  rest was applied. A reload refused after that keeps it taken, and the refusal says so: `the
+  client keys it no longer issues are refused all the same: <names>`, or `the roles it takes
+  from the client keys it keeps are taken all the same: <name> (<roles>)`. A config that does
+  not parse or validate, or under `--bundle-trust` one the bundle does not hold, takes nothing
+  away.
+- **A 2025-11-25 server hears when its client's roots change**, where `[gateway]
+  input_capabilities` names `roots`. MCPdef's `initialize` says `roots: {"listChanged": true}`,
+  and the server is sent `notifications/roots/list_changed` when a 2025-11-25 client on stdio
+  says its roots changed. It is sent one as well when it can first ask, since it was refused
+  before: once that client says it is initialized, and once a reload starts naming `roots`. A
+  server open before a reload named `roots` was told nothing of them, and is sent nothing, as is
+  a 2026-07-28 server.
+- **The performance bar's first row, measured with this release's code beside 0.6.0**:
+  [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#070s-code-beside-060). In each run of a quiet
+  session, an allowed call with a token added under 500 µs at p99 on both builds, with this
+  code as with 0.6.0. In noisier sessions the same day, both went over the bar together.
+  Prefixed tool names cost nothing measurable, nor does the check each call to a shared server
+  makes for an upstream of its caller's own.
+- **A call to a per-caller server, measured**:
+  [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#a-call-to-a-per-caller-server). With a token,
+  it took 43–83 µs more at the median than the same call to a shared server, in each of six
+  long runs, and went over 500 µs at p99 in two of them, where the shared call stayed at
+  +303 µs or under. A new caller's first call, which opens its instance of an HTTP server,
+  took 1.16–1.40 ms at the median. `mcpdef-bench`'s new `allowed-bearer-per-caller` scenario
+  measures both, when named in `--scenarios`.
+
+### Fixed
+
+- **A refused `resources/read` keeps at most 2,048 bytes of its URI**, in its record and in the
+  refusal's reason, whatever refused it: the allowlist, a `[[policy]]` rule, a role, a
+  `transform` rule, the scanner, or an interim result its client cannot take. Only a URI that
+  did not parse was cut before.
+
+### Spec support
+- Built against MCP spec **2025-11-25**, still the default on both sides, and
+  serves and speaks **2026-07-28** beside it, as 0.6.0 does. MCPdef's
+  `initialize` to a 2025-11-25 server says `roots.listChanged` where
+  `[gateway] input_capabilities` names `roots`, and sends it
+  `notifications/roots/list_changed` when a 2025-11-25 client on stdio says
+  its roots changed. A per-caller server's instance keeps the session a
+  2025-11-25 Streamable HTTP server gives it, and ends it with a `DELETE` when
+  the instance is stopped for being idle. `mcpdef conform` asks a server for
+  2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25 by `initialize`, and for
+  2026-07-28 by `server/discover`, and reports which it speaks. Left out by
+  decision, as in 0.6.0: a 2025-11-25 HTTP client's `resources/subscribe` and
+  its server's requests, which need a session the listener does not keep. See
+  `docs/WIRE.md`.
+
 ## [0.6.0] - 2026-11-28
 
 The release that is current with the 2026-07-28 revision of MCP around a call, not only in it.
@@ -30,11 +314,22 @@ under 500 µs at p99 on both builds, in every long run measured. 0.5.0's code me
 beside it, and on a noisier day a VM of the same type put 0.5.0 at the bar.
 [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) says how much of that margin is the host's.
 
-A 0.5.0 config runs unchanged, nothing new is relayed until `[gateway] input_capabilities`
-names it, and 0.5.0 still verifies a ledger 0.6.0 writes. What to know before upgrading is
-below.
+A 0.5.0 config runs as before in all but two ways, both below: a call that sets no
+`upstream_timeout_ms` now stops at five minutes, and `${` in a config string is read as a
+variable. Nothing new is relayed until `[gateway] input_capabilities` names it, and 0.5.0 still
+verifies a ledger 0.6.0 writes. What to know before upgrading is below.
+
+*Corrected 2026-11-28, the day of the release: these notes first said a 0.5.0 config runs
+unchanged, and left the two changes above out of Upgrading.*
 
 ### Upgrading
+- **`upstream_timeout_ms` is five minutes when unset**, where unset meant no bound. A tool that
+  runs longer is now failed as an audited `upstream-timeout`: give it a higher
+  `upstream_timeout_ms`, or `0` for no bound, as before. Progress does not extend it.
+- **`${` in a config string is read as a variable.** A config that meant it literally fails to
+  load where the variable is unset, and takes the gateway's value where it is set: write `$${`
+  for a literal `${`. Under `--bundle-trust`, a bundle with `${` in a value is refused: sign it
+  again without one.
 - **`SIGTERM` and `SIGINT` stop MCPdef in order.** What is in flight has 5 s to finish and be
   recorded, where a signal used to end MCPdef at once. A supervisor that waits less than that
   before it kills the process cuts the grace short: Kubernetes waits 30 s and Docker 10 s by
@@ -2847,7 +3142,8 @@ behaviour, config schema, and audit format are unchanged.
 - Single declarative `mcpdef.toml` config; `mcpdef run` / `mcpdef validate` /
   `mcpdef version`.
 
-[Unreleased]: https://github.com/lucheeseng827/mcpdef/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/mcpdef/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/lucheeseng827/mcpdef/compare/v0.4.0-alpha.1...v0.4.0

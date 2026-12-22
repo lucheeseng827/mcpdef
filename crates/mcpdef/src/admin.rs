@@ -23,8 +23,8 @@ pub use self::guard::{problem, Caller, ConsoleRole, Guard, CONTENT_SECURITY_POLI
 
 use crate::config::Config;
 use crate::gateway::{
-    CredentialStatus, Gateway, HealthState, LastError, TlsStatus, ToolCollision, ToolCost,
-    UpstreamStatus,
+    CredentialStatus, Gateway, HealthState, InstanceCount, LastError, TlsStatus, ToolCollision,
+    ToolCost, UpstreamStatus,
 };
 use crate::listener::Peer;
 use crate::metrics::{render_upstreams, Metrics};
@@ -123,6 +123,12 @@ struct ServerReport<'a> {
     /// context.
     #[serde(skip_serializing_if = "Option::is_none")]
     listing: Option<&'a ToolCost>,
+    /// For a per-caller server, `{ open, max, idle_ms }`: the instances it
+    /// keeps, open or opening, the most it may (`max_instances`), and how
+    /// long one may serve no request before it is stopped (`idle_ms`, absent
+    /// when never). Absent for a shared one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instances: Option<&'a InstanceCount>,
 }
 
 /// The configured servers as `/api/v1/servers` shows them: each one's
@@ -518,6 +524,7 @@ fn servers_report(
                 tls: status.and_then(|u| u.tls.as_ref()),
                 tool_collisions: status.map_or(&[], |u| u.tool_collisions.as_slice()),
                 listing: costs.iter().find(|cost| cost.id == view.id),
+                instances: status.and_then(|u| u.instances.as_ref()),
             }
         })
         .collect();
@@ -627,6 +634,7 @@ mod tests {
             auth_failures: 0,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         }];
         let report = servers_report(&[view("gh"), view("fs")], &live, &[]);
         assert_eq!(report[0]["id"], "gh");
@@ -638,6 +646,41 @@ mod tests {
         // A server the gateway has no place for yet is still starting.
         assert_eq!(report[1]["health"], "starting");
         assert_eq!(report[1]["last_error"], serde_json::Value::Null);
+        assert!(report[0].get("instances").is_none(), "a shared server");
+    }
+
+    /// A per-caller server's report says how many instances it keeps, and
+    /// its limits; an idle instance never stopped has no `idle_ms`.
+    #[test]
+    fn a_per_caller_server_carries_its_instances() {
+        let live = |idle_ms: Option<u64>| {
+            [UpstreamStatus {
+                id: "gh".into(),
+                health: HealthState::Up,
+                restarts: 0,
+                last_error: None,
+                tls: None,
+                credential: None,
+                auth_failures: 0,
+                tool_collisions: Vec::new(),
+                offers: None,
+                instances: Some(InstanceCount {
+                    open: 2,
+                    max: 4,
+                    idle_ms,
+                }),
+            }]
+        };
+        let report = servers_report(&[view("gh")], &live(Some(600_000)), &[]);
+        assert_eq!(
+            report[0]["instances"],
+            serde_json::json!({ "open": 2, "max": 4, "idle_ms": 600_000 })
+        );
+        let report = servers_report(&[view("gh")], &live(None), &[]);
+        assert_eq!(
+            report[0]["instances"],
+            serde_json::json!({ "open": 2, "max": 4 })
+        );
     }
 
     #[test]
@@ -660,6 +703,7 @@ mod tests {
             auth_failures: 0,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         };
         let report = servers_report(
             &[view("secure"), view("plain")],
@@ -769,6 +813,7 @@ mod tests {
             auth_failures: 1,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         };
         let report = servers_report(
             &[view("remote"), view("local")],

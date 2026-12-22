@@ -15,6 +15,7 @@ no third-party crate to the workspace. What it measured on a named machine is in
 | `allowed` | An allowlisted `tools/call`, through the gateway **and** straight to the same upstream, at 1 and 16 clients | The difference is what the gateway adds to a call. Measured in the same run, so the machine cancels out |
 | `allowed-bearer` | The `allowed` call through a second gateway, one with `[gateway.auth]` on, that checks an RS256 bearer token on every call against keys pinned in its config | What checking a token adds. The keys are in memory, as a fetched JWKS is once cached, and no token is cached: each call's signature and claims are checked |
 | `allowed-bearer-fsync` | The `allowed-bearer` call through a third gateway, one with `[gateway] audit_fsync` on, so that each audit record is on disk before the reply | What a reply that means "recorded on disk" costs. Mostly the disk's: an `fsync` takes what the storage underneath takes |
+| `allowed-bearer-per-caller` | The `allowed-bearer` call to a server set `isolation = "per-caller"`, all as one caller, whose instance the warm-up opens; then 32 new callers' first calls, one after another, each opening its caller's instance. The upstream is the HTTP mock, giving each `initialize` a session, as a per-caller HTTP server needs. The run fails unless the gateway's ledger records an instance opened for each caller. Only when named in `--scenarios`: a gateway before 0.7.0 has no per-caller servers | What going to a caller's own instance adds to a call, beside `allowed-bearer`'s shared server, and what a new caller's first call costs |
 | `denied` | A call the allowlist refuses | The short-circuit path: no upstream involved |
 | `slow-neighbour` | 20 upstreams, one of which takes 5 s to answer; the latency of calls to the other 19 from 8 clients (`--neighbour-concurrency` sets another count), with and without that slow call in flight. Run over HTTP upstreams and over stdio upstreams | Whether one slow server holds up calls to every other one. A gateway that keeps upstreams independent shows a ratio near **1×** |
 | `wasm-instantiate` | A WASM component (by default the sandbox's `echo` fixture) compiled once, then a fresh instance of it made 3,000 times, each with a store, a memory and a WASI context of its own, as the gateway makes one. Timed in the harness's own process through the sandbox's API, and only in a harness built with the `wasm` feature | What a fresh, isolated instance would cost per session or per call. The gateway makes one instance per server today, so no call through it would time this |
@@ -26,6 +27,12 @@ which any call did not, or which made fewer calls than it was asked to, fails:
 it writes its report, so the calls can be looked at, and exits 1. Its
 percentiles would leave those calls out, and a gateway that broke halfway, or
 got faster by answering wrongly, would read as fast.
+
+Each gateway's config leaves everything but what a scenario turns on at its
+default, and says `tool_namespace = "prefix"`, 0.7.0's default, outright, so that
+a build from before then, which lists each tool as its server names it unless
+told, runs the same config. A call through a gateway names the tool as it lists
+it, `<server>__<tool>`; a call straight to the upstream, as the upstream does.
 
 ## Running it
 
@@ -41,7 +48,7 @@ without `wasm-instantiate`):
 
 ```sh
 ./target/release/mcpdef-bench run --out report.json [--quick | --long] \
-    [--scenarios allowed,allowed-bearer,allowed-bearer-fsync,denied,slow-neighbour,idle-rss,wasm-instantiate] \
+    [--scenarios allowed,allowed-bearer,allowed-bearer-fsync,allowed-bearer-per-caller,denied,slow-neighbour,idle-rss,wasm-instantiate] \
     [--slow-ms 5000] [--wasm-component path/to/component.wasm] \
     [--concurrency 1,16] [--neighbour-concurrency 8] [--requests 3000] \
     [--mcpdef path/to/mcpdef] [--note "…"]
@@ -328,10 +335,11 @@ runs on the same kind of machine:
 | `audit-fsync-and-wasm-glibc.json`, `audit-fsync-static-musl.json`, `wasm-instantiate-static-musl.json` | The fsync and WASM rows, measured on the change that adds them, on the VM 0.4.0's numbers came from. In order: the glibc build with `allowed-bearer`, `allowed-bearer-fsync` and `wasm-instantiate`; the static gateway with the first two; and the harness itself built static, for `wasm-instantiate`, since the sandbox runs in the harness. Each is the median of three runs |
 | `first-call-static-musl.json`, `first-call-glibc.json` | `first-call`, ten runs each, of the gateway after 0.4.0 as the release builds it, for `x86_64-unknown-linux-musl` and for `x86_64-unknown-linux-gnu`, on a 4-vCPU cloud VM (Intel Xeon @ 2.80 GHz). The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#the-first-governed-call)'s first governed call. `compare` does not read them |
 | `0.5.0-long-glibc-{1,2,3}.json`, `0.5.0-long-static-musl-{1,2,3}.json` | 0.5.0's gateway (`872ff093e`) as the release builds it, for `x86_64-unknown-linux-gnu` and for `x86_64-unknown-linux-musl`: three long runs of each build, alternating builds, on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), the day 0.5.0 was released. Every run is kept, since the bar holds each run to it. Kept for the record: a VM of the same type measured the same code differently on another day |
-| `0.6.0-long-glibc-{1,2,3}.json`, `0.6.0-long-static-musl-{1,2,3}.json` | 0.6.0's gateway, measured at its last change to a call's path (`f8a2edf00`), which comes before the release's version bump, so the reports say 0.5.0. Built as the release builds it, both targets. Three long runs of each build on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), alternating with 0.5.0's builds run by run. Every run is kept. The long runs behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#long-runs) |
+| `0.6.0-long-glibc-{1,2,3}.json`, `0.6.0-long-static-musl-{1,2,3}.json` | 0.6.0's gateway as of `f8a2edf00`, before the release's version bump, so the reports say 0.5.0. The one later change on a call's path, the default upstream timeout, was measured beside it afterwards ([docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#long-runs)). Built as the release builds it, both targets. Three long runs of each build on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz), alternating with 0.5.0's builds run by run. Every run is kept. The long runs behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#long-runs) |
 | `0.5.0-beside-0.6.0-long-glibc-{1,2,3}.json`, `0.5.0-beside-0.6.0-long-static-musl-{1,2,3}.json` | 0.5.0's builds, in the same session as `0.6.0-long-*`, alternating with them |
 | `0.6.0-glibc.json`, `0.6.0-static-musl.json` | 0.6.0's gateway as above, every scenario but `wasm-instantiate` in a full run, in the same session. Each is the median of three runs. The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md) |
 | `0.5.0-beside-0.6.0-glibc.json`, `0.5.0-beside-0.6.0-static-musl.json` | 0.5.0's builds, the same, in the same session. Each is the median of three runs |
+| `0.7.0-per-caller-long-glibc-{1,2,3}.json`, `0.7.0-per-caller-long-static-musl-{1,2,3}.json` | 0.7.0's code as of `f235cb454`, before its version bump, so the reports say 0.6.0. Built as the release builds it, both targets, with Rust 1.97.0. Three long runs of each build, alternating builds, on a 4-vCPU cloud VM (Intel Xeon @ 2.30 GHz), each with `allowed`, `allowed-bearer` and `allowed-bearer-per-caller`. Every run is kept. The numbers behind [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md#a-call-to-a-per-caller-server) |
 | `ci-ubuntu-24.04.json` | *Not yet recorded.* The baseline for the scheduled CI run. To create it, run the **mcpdef bench** workflow once by hand, download its `mcpdef-bench` artifact, and commit its `bench.json` under this name |
 
 To refresh a baseline after an intended change, run the same command on the same

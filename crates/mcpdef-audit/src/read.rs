@@ -13,7 +13,7 @@
 //! are unless the clock was set back: `since` can miss a record written after
 //! the clock stepped back.
 
-use crate::{AuditError, Record};
+use crate::{readable, said, AuditError, Record, LEDGER_FORMAT};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
@@ -114,20 +114,37 @@ pub fn page(
     filter: &Filter,
     budget: u64,
 ) -> Result<Page, AuditError> {
+    match open(path.as_ref())? {
+        Some((file, len)) => page_in(file, len, before, limit, filter, budget),
+        None => Ok(Page {
+            records: Vec::new(),
+            next: None,
+            scanned: 0,
+        }),
+    }
+}
+
+/// [`page`] of `file`, read no further than `len`, its length when its
+/// format was read.
+fn page_in(
+    file: File,
+    len: u64,
+    before: Option<Cursor>,
+    limit: usize,
+    filter: &Filter,
+    budget: u64,
+) -> Result<Page, AuditError> {
     let mut page = Page {
         records: Vec::new(),
         next: None,
         scanned: 0,
     };
-    let Some(file) = open(path.as_ref())? else {
-        return Ok(page);
-    };
     let mut lines = match before {
         Some(cursor) => {
-            let end = at_line(&file, cursor.offset)?;
+            let end = at_line(&file, cursor.offset, len)?;
             Backward::at(file, end)
         }
-        None => Backward::at_end(file)?,
+        None => Backward::at_end(file, len)?,
     };
     while page.records.len() < limit && page.scanned < budget {
         let Some((offset, line)) = lines.prev()? else {
@@ -159,10 +176,16 @@ pub fn page(
 
 /// The record numbered `seq`, if the ledger holds it.
 pub fn find(path: impl AsRef<Path>, seq: u64) -> Result<Option<Record>, AuditError> {
-    let Some(mut file) = open(path.as_ref())? else {
-        return Ok(None);
-    };
-    let end = complete_end(&mut file)?;
+    match open(path.as_ref())? {
+        Some((file, len)) => find_in(file, len, seq),
+        None => Ok(None),
+    }
+}
+
+/// [`find`] in `file`, read no further than `len`, its length when its
+/// format was read.
+fn find_in(mut file: File, len: u64, seq: u64) -> Result<Option<Record>, AuditError> {
+    let end = complete_end(&mut file, len)?;
     let offset = first_from(&mut file, end, seq)?;
     match line_from(&mut file, offset, end)? {
         Some((at, line, _)) => {
@@ -178,27 +201,56 @@ pub struct Follow {
     file: File,
     /// Where the next record's line starts.
     offset: u64,
+    /// Whether the ledger's first record was read for its format. Not yet
+    /// for one that held none whole when it was opened: the first record
+    /// read is then its first.
+    settled: bool,
 }
 
 impl Follow {
     /// Every record, from the first.
     pub fn start(path: impl AsRef<Path>) -> Result<Follow, AuditError> {
+        let file = File::open(path)?;
+        let settled = readable(&file)?;
         Ok(Follow {
-            file: File::open(path)?,
+            file,
             offset: 0,
+            settled,
         })
     }
 
     /// The records after the one numbered `seq`, or, when `seq` is `None` or
     /// not yet written, those appended from now on.
     pub fn after(path: impl AsRef<Path>, seq: Option<u64>) -> Result<Follow, AuditError> {
-        let mut file = File::open(path)?;
-        let end = complete_end(&mut file)?;
+        let file = File::open(path)?;
+        let settled = readable(&file)?;
+        Follow::placed(file, settled, seq)
+    }
+
+    /// A follower of `file`, whose format `settled` says was read from its
+    /// first record, placed after `seq`. One that held no first record when
+    /// it was read starts at its start: a record there now was appended
+    /// since, and the first it reads is the ledger's first, whose format it
+    /// reads, however soon after the check that record came.
+    fn placed(mut file: File, settled: bool, seq: Option<u64>) -> Result<Follow, AuditError> {
+        if !settled {
+            return Ok(Follow {
+                file,
+                offset: 0,
+                settled,
+            });
+        }
+        let len = file.metadata()?.len();
+        let end = complete_end(&mut file, len)?;
         let offset = match seq.and_then(|s| s.checked_add(1)) {
             Some(next) => first_from(&mut file, end, next)?,
             None => end,
         };
-        Ok(Follow { file, offset })
+        Ok(Follow {
+            file,
+            offset,
+            settled,
+        })
     }
 
     /// Up to `max` records appended since the last read, in order, each with
@@ -230,6 +282,17 @@ impl Follow {
             if line.trim_ascii().is_empty() {
                 continue;
             }
+            if !self.settled {
+                // The ledger's first record, written since it was opened:
+                // one a later release began is refused, and stays so.
+                match said(&line) {
+                    found if found > LEDGER_FORMAT => {
+                        self.offset = at;
+                        return Err(AuditError::NewerFormat { found });
+                    }
+                    _ => self.settled = true,
+                }
+            }
             let record = parse(&line, at)?;
             let text = String::from_utf8(std::mem::take(&mut line)).map_err(|e| {
                 AuditError::CorruptAt {
@@ -243,10 +306,19 @@ impl Follow {
     }
 }
 
-/// The ledger at `path` open for reading, or `None` if there is none yet.
-fn open(path: &Path) -> Result<Option<File>, AuditError> {
+/// The ledger at `path` open for reading, and how long it was before its
+/// format was read, or `None` if there is none yet. One of a format newer
+/// than this release reads is refused. A reader that reads no further than
+/// that length reads only what the format was read for: a first record
+/// appended after it is past it, and every record before it is of the
+/// format read, or of none yet.
+fn open(path: &Path) -> Result<Option<(File, u64)>, AuditError> {
     match File::open(path) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => {
+            let len = file.metadata()?.len();
+            readable(&file)?;
+            Ok(Some((file, len)))
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -259,14 +331,14 @@ fn parse(line: &[u8], offset: u64) -> Result<Record, AuditError> {
     })
 }
 
-/// `offset`, once it is known to start a line of `file`: the start of the
-/// file, or just after a newline within it.
-fn at_line(mut file: &File, offset: u64) -> Result<u64, AuditError> {
+/// `offset`, once it is known to start a line of `file` within its first
+/// `len` bytes: the start of the file, or just after a newline within them.
+fn at_line(mut file: &File, offset: u64, len: u64) -> Result<u64, AuditError> {
     let refused = || AuditError::Cursor("not a cursor this ledger gave".into());
     if offset == 0 {
         return Ok(0);
     }
-    if offset > file.metadata()?.len() {
+    if offset > len {
         return Err(refused());
     }
     let mut byte = [0u8];
@@ -279,9 +351,10 @@ fn at_line(mut file: &File, offset: u64) -> Result<u64, AuditError> {
     }
 }
 
-/// Where the file's complete lines end: after its last newline.
-fn complete_end(file: &mut File) -> std::io::Result<u64> {
-    let mut pos = file.metadata()?.len();
+/// Where the complete lines of the file's first `len` bytes end: after the
+/// last newline among them.
+fn complete_end(file: &mut File, len: u64) -> std::io::Result<u64> {
+    let mut pos = len;
     let mut chunk = Vec::new();
     while pos > 0 {
         let take = pos.min(CHUNK);
@@ -378,10 +451,9 @@ impl Backward {
         }
     }
 
-    /// Reading back from the end of the file's complete lines: a line after
-    /// the last newline is still being written.
-    fn at_end(file: File) -> std::io::Result<Backward> {
-        let len = file.metadata()?.len();
+    /// Reading back from the end of the complete lines of the file's first
+    /// `len` bytes: a line after the last newline is still being written.
+    fn at_end(file: File, len: u64) -> std::io::Result<Backward> {
         let mut lines = Backward::at(file, len);
         loop {
             if let Some(i) = lines.buf.iter().rposition(|&b| b == b'\n') {
@@ -449,7 +521,8 @@ mod tests {
     use mcpdef_core::Decision;
     use std::io::Write;
 
-    /// A ledger of `n` records in `dir`: every third denied under `rule-<k>`,
+    /// A ledger of `n` records in `dir`, as 0.6.0 left one, with no record
+    /// first that says its format: every third denied under `rule-<k>`,
     /// servers `a` to `c` in turn, tools `t0` to `t4`, every fifth an admin
     /// record with agent `mcpdef`.
     fn ledger(dir: &Path, n: u64) -> std::path::PathBuf {
@@ -483,7 +556,282 @@ mod tests {
                 })
                 .unwrap();
         }
+        unmarked(&path);
         path
+    }
+
+    /// The ledger at `path` without the record that says its format, each
+    /// record after it numbered and chained again.
+    fn unmarked(path: &Path) {
+        let mut prev = crate::GENESIS.to_string();
+        let lines: Vec<String> = crate::read_all(path)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.ledger_format.is_none())
+            .enumerate()
+            .map(|(seq, mut r)| {
+                r.seq = seq as u64;
+                r.prev_hash = std::mem::take(&mut prev);
+                r.hash = r.compute_hash();
+                prev.clone_from(&r.hash);
+                serde_json::to_string(&r).unwrap() + "\n"
+            })
+            .collect();
+        std::fs::write(path, lines.concat()).unwrap();
+    }
+
+    /// A ledger this release began says its format first, and each reader
+    /// reads that record as one: newest first, by its number, as it comes.
+    #[test]
+    fn a_ledger_that_says_its_format_reads_that_record_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let mut ledger = Ledger::open(&path).unwrap();
+        for tool in ["a", "b"] {
+            ledger
+                .append(Entry {
+                    agent: "agent:x".into(),
+                    server: "s".into(),
+                    method: Some("tools/call".into()),
+                    tool: Some(tool.into()),
+                    decision: Decision::Allow,
+                    latency_ms: 0,
+                    attrs: Attrs::default(),
+                })
+                .unwrap();
+        }
+        let all = Filter::default();
+        let newest = page(&path, None, 10, &all, u64::MAX).unwrap();
+        assert_eq!(seqs(&newest.records), [2, 1, 0]);
+        let format = find(&path, 0).unwrap().expect("the first record");
+        assert_eq!(
+            (format.kind.as_deref(), format.ledger_format),
+            (Some(crate::LEDGER_KIND), Some(crate::LEDGER_FORMAT))
+        );
+        let ledgers = Filter {
+            kind: Some(crate::LEDGER_KIND.into()),
+            ..Filter::default()
+        };
+        assert_eq!(
+            seqs(&page(&path, None, 10, &ledgers, u64::MAX).unwrap().records),
+            [0]
+        );
+        let read = Follow::start(&path).unwrap().read(10).unwrap();
+        assert_eq!(
+            read.iter().map(|(r, _)| r.seq).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
+    /// A ledger followed from before it held a record, which a later release
+    /// then begins, is refused when its first record comes, and on each read
+    /// after: a follower does not read on in a format it may not know. One
+    /// this release begins is followed as it is written.
+    #[test]
+    fn a_ledger_a_later_release_begins_while_it_is_followed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made.log");
+        Ledger::open(&made)
+            .unwrap()
+            .append(Entry {
+                agent: "agent:x".into(),
+                server: "s".into(),
+                method: None,
+                tool: None,
+                decision: Decision::Allow,
+                latency_ms: 0,
+                attrs: Attrs::default(),
+            })
+            .unwrap();
+        let ours = std::fs::read_to_string(&made).unwrap();
+        let newer = ours.replacen("\"ledger_format\":1", "\"ledger_format\":2", 1);
+        assert_ne!(newer, ours);
+
+        let path = dir.path().join("audit.log");
+        std::fs::write(&path, "").unwrap();
+        let mut from_start = Follow::start(&path).unwrap();
+        let mut from_now = Follow::after(&path, None).unwrap();
+        assert!(from_start.read(10).unwrap().is_empty());
+        std::fs::write(&path, &newer).unwrap();
+        for follow in [&mut from_start, &mut from_now] {
+            for _ in 0..2 {
+                let err = follow.read(10).unwrap_err();
+                assert!(
+                    matches!(err, AuditError::NewerFormat { found: 2 }),
+                    "{err:?}"
+                );
+            }
+        }
+
+        let begun = dir.path().join("ours.log");
+        std::fs::write(&begun, "").unwrap();
+        let mut follow = Follow::start(&begun).unwrap();
+        std::fs::write(&begun, &ours).unwrap();
+        assert_eq!(follow.read(10).unwrap().len(), 2);
+
+        // The race: the first record lands between a follower's format check
+        // and its placing, with one after it. The follower starts at the
+        // ledger's start all the same, and is refused there.
+        let raced = dir.path().join("raced.log");
+        std::fs::write(&raced, "").unwrap();
+        let file = File::open(&raced).unwrap();
+        let settled = readable(&file).unwrap();
+        assert!(!settled);
+        std::fs::write(&raced, &newer).unwrap();
+        let mut follow = Follow::placed(file, settled, None).unwrap();
+        let err = follow.read(10).unwrap_err();
+        assert!(
+            matches!(err, AuditError::NewerFormat { found: 2 }),
+            "{err:?}"
+        );
+        // As for this release's: from its first record on.
+        std::fs::write(&raced, "").unwrap();
+        let file = File::open(&raced).unwrap();
+        let settled = readable(&file).unwrap();
+        std::fs::write(&raced, &ours).unwrap();
+        let mut follow = Follow::placed(file, settled, Some(7)).unwrap();
+        assert_eq!(follow.read(10).unwrap().len(), 2);
+    }
+
+    /// A ledger a later release began, of a format newer than this one reads,
+    /// is refused by every reader and every writer, by its format: nothing is
+    /// read from it, nor written to it.
+    #[test]
+    fn a_ledger_of_a_newer_format_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let mut ledger = Ledger::open(&path).unwrap();
+        ledger
+            .append(Entry {
+                agent: "agent:x".into(),
+                server: "s".into(),
+                method: None,
+                tool: None,
+                decision: Decision::Allow,
+                latency_ms: 0,
+                attrs: Attrs::default(),
+            })
+            .unwrap();
+        drop(ledger);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let newer = text.replacen("\"ledger_format\":1", "\"ledger_format\":2", 1);
+        assert_ne!(newer, text);
+        // As it is, after a line every reader passes over as blank, and its
+        // first record alone, whole but for its newline.
+        let header = newer.lines().next().unwrap();
+        for newer in [
+            newer.clone(),
+            format!("\u{c}\n{newer}"),
+            format!("\u{b}\n\u{3000}\n{newer}"),
+            header.to_string(),
+        ] {
+            refused_whole(&path, &newer);
+        }
+    }
+
+    /// Each reader and writer of the ledger at `path`, holding `newer`: each
+    /// refuses it, and it is left as it is.
+    fn refused_whole(path: &Path, newer: &str) {
+        let path = path.to_path_buf();
+        std::fs::write(&path, newer).unwrap();
+        assert_eq!(crate::ledger_format(&path).unwrap(), 2, "{newer:?}");
+        let refused = |result: Result<(), AuditError>| {
+            let err = result.expect_err("refused");
+            assert!(
+                matches!(err, AuditError::NewerFormat { found: 2 }),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "the ledger is format 2, and this MCPdef reads ledgers up to format 1: a later \
+                 release began it"
+            );
+        };
+        let all = Filter::default();
+        refused(page(&path, None, 10, &all, u64::MAX).map(drop));
+        refused(find(&path, 0).map(drop));
+        refused(Follow::start(&path).map(drop));
+        refused(Follow::after(&path, None).map(drop));
+        refused(crate::read_all(&path).map(drop));
+        refused(crate::verify(&path).map(drop));
+        refused(Ledger::open(&path).map(drop));
+        let mut attached = Ledger::attach(&path, crate::Durability::Os).unwrap();
+        let entry = Entry {
+            agent: "agent:x".into(),
+            server: "s".into(),
+            method: None,
+            tool: None,
+            decision: Decision::Allow,
+            latency_ms: 0,
+            attrs: Attrs::default(),
+        };
+        refused(attached.append(entry).map(drop));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    /// A page and a find read no further than the ledger held when its
+    /// format was read: a first record appended since, of a later release's
+    /// format, is not read. Opened again, it is refused by its format.
+    #[test]
+    fn a_page_and_a_find_read_no_further_than_what_the_format_was_read_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made.log");
+        let mut ledger = Ledger::open(&made).unwrap();
+        for _ in 0..3 {
+            ledger
+                .append(Entry {
+                    agent: "agent:x".into(),
+                    server: "s".into(),
+                    method: None,
+                    tool: None,
+                    decision: Decision::Allow,
+                    latency_ms: 0,
+                    attrs: Attrs::default(),
+                })
+                .unwrap();
+        }
+        let newer = std::fs::read_to_string(&made).unwrap().replacen(
+            "\"ledger_format\":1",
+            "\"ledger_format\":2",
+            1,
+        );
+        let path = dir.path().join("audit.log");
+        let all = Filter::default();
+
+        std::fs::write(&path, "").unwrap();
+        let (file, len) = open(&path).unwrap().unwrap();
+        assert_eq!(len, 0);
+        std::fs::write(&path, &newer).unwrap();
+        let read = page_in(file, len, None, 10, &all, u64::MAX).unwrap();
+        assert!(read.records.is_empty() && read.next.is_none());
+        // Nor does a cursor take it there: one past that length is no cursor
+        // the ledger gave.
+        std::fs::write(&path, "").unwrap();
+        let (file, len) = open(&path).unwrap().unwrap();
+        std::fs::write(&path, &newer).unwrap();
+        let second = newer.find('\n').unwrap() as u64 + 1;
+        let past = Cursor {
+            seq: 1,
+            offset: second,
+        };
+        assert!(matches!(
+            page_in(file, len, Some(past), 10, &all, u64::MAX),
+            Err(AuditError::Cursor(_))
+        ));
+
+        std::fs::write(&path, "").unwrap();
+        let (file, len) = open(&path).unwrap().unwrap();
+        std::fs::write(&path, &newer).unwrap();
+        assert!(find_in(file, len, 0).unwrap().is_none());
+
+        assert!(matches!(
+            page(&path, None, 10, &all, u64::MAX),
+            Err(AuditError::NewerFormat { found: 2 })
+        ));
+        assert!(matches!(
+            find(&path, 0),
+            Err(AuditError::NewerFormat { found: 2 })
+        ));
     }
 
     fn seqs(records: &[Record]) -> Vec<u64> {

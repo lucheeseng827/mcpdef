@@ -28,11 +28,12 @@ fn server(id: &str, args: &[&str], tools: &[&str]) -> String {
 }
 
 /// A config whose ledger is in `dir`, with `gateway` added to its `[gateway]`
-/// table.
+/// table. Its tools are listed as their servers name them: what is tested here
+/// is the reload, not how tools are named.
 fn config(dir: &Path, gateway: &str, servers: &[impl AsRef<str>]) -> String {
     let audit = dir.join("audit.log");
     let servers: String = servers.iter().map(AsRef::as_ref).collect();
-    format!("[gateway]\nlisten = \"127.0.0.1:0\"\naudit = {audit:?}\n{gateway}\n\n{servers}")
+    format!("[gateway]\nlisten = \"127.0.0.1:0\"\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n{servers}")
 }
 
 /// A gateway started from the config at `path` as `mcpdef run` starts one,
@@ -456,6 +457,35 @@ impl Drop for Running {
     }
 }
 
+/// `mcpdef run` on the config at `path`: the process, its pid, and what it
+/// writes to stderr, a line at a time.
+#[cfg(unix)]
+fn run_binary(path: &Path) -> (Running, String, std::sync::mpsc::Receiver<String>) {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mcpdef"))
+        .args(["run", "--config"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let stderr = child.stderr.take().unwrap();
+    let (send, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (Running(child), pid, lines)
+}
+
 /// The real binary: a `SIGHUP`, sent the moment the gateway says it is ready,
 /// applies the edited config, and the admin API follows along.
 #[cfg(unix)]
@@ -641,33 +671,11 @@ async fn under_strict_a_reload_to_a_config_with_a_warning_is_refused() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reload_prints_its_warnings_and_under_strict_refuses_them() {
-    use std::io::BufRead;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mcpdef.toml");
     let a = server("a", &[], &["echo"]);
     std::fs::write(&path, config(dir.path(), "", &[&a])).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mcpdef"))
-        .args(["run", "--config"])
-        .arg(&path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id().to_string();
-    let stderr = child.stderr.take().unwrap();
-    let _running = Running(child);
-    let (send, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if send.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let (_running, pid, lines) = run_binary(&path);
     let mut seen = Vec::new();
     let mut next = || {
         let line = lines
@@ -713,4 +721,60 @@ async fn a_reload_prints_its_warnings_and_under_strict_refuses_them() {
         "{line}"
     );
     assert!(!line.contains("hunter2"), "{line}");
+}
+
+/// A reload that takes a client key away says so as it refuses the key,
+/// before it applies anything else, and its refusal says so again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_says_so_as_it_refuses_a_key_it_takes_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcpdef.toml");
+    let a = server("a", &[], &["echo"]);
+    let auth = "[gateway.auth]\nenabled = true\nmethods = [\"key\"]\n\n\
+                [[role]]\nname = \"reader\"\ngrants = [\"a:echo\"]\n";
+    let key = format!(
+        "\n[[key]]\nname = \"ci-bot\"\nsha256 = {:?}\nroles = [\"reader\"]\n",
+        hex::encode(mcpdef::gateway::key_digest("mcpdef_key_ci"))
+    );
+    std::fs::write(&path, config(dir.path(), &format!("{auth}{key}"), &[&a])).unwrap();
+    let (_running, pid, lines) = run_binary(&path);
+    let mut seen = Vec::new();
+    let mut next = || {
+        let line = lines
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("no more lines; stderr so far: {seen:#?}"));
+        seen.push(line.clone());
+        line
+    };
+    while !next().contains(" ready ") {}
+
+    // Without the key, and with a setting only a restart can change.
+    let restart = format!("max_inflight = 8\n{auth}");
+    std::fs::write(&path, config(dir.path(), &restart, &[&a])).unwrap();
+    let sent = std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let mut line = next();
+    while !line.starts_with("mcpdef: config reload") {
+        line = next();
+    }
+    assert_eq!(
+        line,
+        "mcpdef: config reload: the client keys it no longer issues are refused from now on: \
+         ci-bot"
+    );
+    while !line.starts_with("mcpdef: config reload refused") {
+        line = next();
+    }
+    assert!(
+        line.starts_with(
+            "mcpdef: config reload refused (sighup), restart-required: [gateway] max_inflight \
+             changed; the client keys it no longer issues are refused all the same: ci-bot; \
+             still serving "
+        ),
+        "{line}"
+    );
 }

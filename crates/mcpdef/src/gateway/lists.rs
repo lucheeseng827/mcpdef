@@ -3,6 +3,8 @@
 //! lets it show is answered as one page in config order, each entry naming
 //! its server in `_meta`. An entry two servers show is shown once, from the
 //! first, and a request for it goes there.
+use super::caller::Who;
+use super::supervise::Together;
 use super::{deny_reason, lock, Gateway, Governance, Slot, Upstream, CACHE_SCOPE, CACHE_TTL_MS};
 use mcpdef_core::wire::{error_code, WireModel};
 use mcpdef_core::{method, Id, Message};
@@ -112,6 +114,7 @@ impl Gateway {
         g: &Governance,
         id: Id,
         msg: &Message,
+        who: &Who<'_>,
         era: WireModel,
         listing: Listing,
     ) -> Message {
@@ -139,12 +142,34 @@ impl Gateway {
                 .is_some_and(|r| !r.templates.is_empty()),
             Listing::Prompts => g.policy.prompts(server).is_some(),
         };
+        // A per-caller server's list is its caller's instance's: one that
+        // cannot be had, for a caller none names say, adds nothing. Its
+        // instances open together, and each server is asked once its own
+        // connection is had: a list waits on the slowest to open, never on
+        // the sum of them.
+        let mut reaching = Together::new(
+            g.upstreams
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| exposes(&slot.id))
+                .map(|(index, slot)| async move {
+                    let up = match &slot.instances {
+                        None => slot.conn.clone(),
+                        Some(_) => self
+                            .serving(slot, who)
+                            .await
+                            .ok()
+                            .map(|serving| serving.up.into_owned()),
+                    };
+                    (index, slot, up)
+                }),
+        );
         let mut asks = JoinSet::new();
-        for (index, slot) in g.upstreams.iter().enumerate() {
-            let Some(up) = slot.conn.as_ref().filter(|_| exposes(&slot.id)) else {
+        while let Some((_, (index, slot, up))) = reaching.next().await {
+            let Some(up) = up else {
                 continue;
             };
-            let (slot, up) = (slot.clone(), Arc::clone(up));
+            let slot = slot.clone();
             let client = Arc::clone(&self.inner.client_info);
             let timeout = g.upstream_timeout;
             asks.spawn(async move {

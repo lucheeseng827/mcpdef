@@ -31,11 +31,12 @@ async fn start(text: &str) -> Gateway {
     build_gateway(&config).await.unwrap()
 }
 
-async fn echo(gw: &Gateway) -> String {
+/// A call to `server`'s `echo`, by the name the gateway lists it by.
+async fn echo(gw: &Gateway, server: &str) -> String {
     let call = Message::request(
         Id::Num(1),
         method::TOOLS_CALL,
-        Some(json!({ "name": "echo", "arguments": {} })),
+        Some(json!({ "name": format!("{server}__echo"), "arguments": {} })),
     );
     let reply = gw.handle(call).await.unwrap().expect("a reply");
     reply.result.as_ref().expect("a result")["content"][0]["text"]
@@ -86,7 +87,7 @@ async fn a_pinned_self_signed_upstream_is_served_and_a_wrong_pin_says_why() {
         &server("appliance", &upstream.url(), &pinned(pin)),
     ))
     .await;
-    assert_eq!(echo(&gw).await, "echo:{}");
+    assert_eq!(echo(&gw, "appliance").await, "echo:{}");
     // A pin is verification: nothing is recorded as connected unverified.
     assert!(records(dir.path())
         .iter()
@@ -140,7 +141,7 @@ async fn the_output_of_mcpdef_tls_pin_pastes_into_a_config_that_works() {
         &server("appliance", &upstream.url(), &table),
     ))
     .await;
-    assert_eq!(echo(&gw).await, "echo:{}");
+    assert_eq!(echo(&gw, "appliance").await, "echo:{}");
 }
 
 #[tokio::test]

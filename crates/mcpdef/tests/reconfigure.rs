@@ -336,12 +336,13 @@ async fn a_changed_upstream_whose_new_settings_fail_keeps_serving_on_its_old_one
         "why the new settings failed is kept"
     );
     assert_eq!(status.restarts, 0);
-    // No down record: it never went down.
+    // No down record: it never went down. (The ledger's first says its
+    // format.)
     let events: Vec<Record> = std::fs::read_to_string(dir.path().join("audit.log"))
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str::<Record>(l).unwrap())
-        .filter(|r| r.kind.is_some())
+        .filter(|r| r.kind.is_some() && r.kind.as_deref() != Some(mcpdef_audit::LEDGER_KIND))
         .collect();
     assert!(events.is_empty(), "{events:?}");
 }

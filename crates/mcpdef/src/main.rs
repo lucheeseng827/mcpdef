@@ -20,6 +20,7 @@
 //!   mcpdef egress show  --config mcpdef.toml   the egress (SSRF) policy for HTTP upstreams
 //!   mcpdef pin          --config mcpdef.toml   approve the upstreams' current tool definitions
 //!   mcpdef diff-tools   --config mcpdef.toml   compare them to the pins; non-zero on a change
+//!   mcpdef conform      <url> | --server ID | -- <command>  [--format json] [--require ID]   probe a server, calling no tool
 //!   mcpdef tls init     --config mcpdef.toml [--new-ca]   the local CA, and how clients trust it
 //!   mcpdef tls show     --config mcpdef.toml   each listener's TLS, the local CA, upstream profiles
 //!   mcpdef tls export-ca --config mcpdef.toml [--out F]   the local CA's certificate
@@ -38,13 +39,13 @@ use mcpdef::config::{
     AuthConfig, AuthMethod, AuthRequire, CertIdentity, ClientAuthConfig, ListenerTlsConfig,
     ListenerTlsMode,
 };
-use mcpdef::connect::{build_gateway, examine, opener, tool_findings, warn};
+use mcpdef::connect::{build_gateway, examine, opener, tool_findings, warn, Probing};
 use mcpdef::doctor::{self, Finding, Mark, Section};
 use mcpdef::import;
 use mcpdef::listener::{
     serve_http_on, serve_https_on, serve_proxied_on, AuthState, Fetching, JwksRefresher,
 };
-use mcpdef::redact::{redact_url, redact_urls};
+use mcpdef::redact::{redact_command, redact_url, redact_urls};
 use mcpdef::reload::{Reloader, Snapshot, WATCH_INTERVAL};
 use mcpdef::tls::issued::{self, Revoked};
 use mcpdef::tls::{self, local_ca, ListenerTls, Serving};
@@ -220,7 +221,9 @@ enum Cmd {
         /// Override the active gateway profile for this call.
         #[arg(long)]
         profile: Option<String>,
-        /// The tool to invoke (a name from `mcpdef servers list` / `tools/list`).
+        /// The tool to invoke, by the name `tools/list` gives it, as `mcpdef
+        /// tools list` shows: `<server>__<tool>`, unless `[gateway]
+        /// tool_namespace = "off"`.
         tool: String,
         /// Tool arguments as a JSON object (default `{}`).
         #[arg(long, default_value = "{}")]
@@ -326,6 +329,47 @@ enum Cmd {
         #[arg(long, default_value = "mcpdef.toml")]
         config: PathBuf,
     },
+    /// Probe an MCP server, calling none of its tools: which revisions it
+    /// speaks, how it opens and ends a session, its tool list's hygiene, its
+    /// error discipline, and a digest of each tool, as `mcpdef pin` makes it.
+    /// It prints a line for each check, or with `--format json` the whole
+    /// report, and exits non-zero when the server answered nothing, or when a
+    /// check `--require` names did not pass.
+    Conform {
+        /// The server's endpoint over HTTP: Streamable HTTP, or the
+        /// 2024-11-05 HTTP+SSE bridge.
+        #[arg(
+            required_unless_present_any = ["command", "server"],
+            conflicts_with = "command"
+        )]
+        url: Option<String>,
+        /// A `[[server]]` of `--config` to probe, by its id: opened as the
+        /// gateway opens it, with its environment, its credentials and its
+        /// TLS profile.
+        #[arg(long, conflicts_with_all = ["url", "command"])]
+        server: Option<String>,
+        /// The config `--server` names an entry of: `mcpdef.toml`, unless
+        /// given.
+        #[arg(long, requires = "server", conflicts_with_all = ["url", "command"])]
+        config: Option<PathBuf>,
+        /// How long to wait for each answer, in seconds.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=600))]
+        timeout: u64,
+        /// How to print the report: `table`, a line for each check, or
+        /// `json`, the whole report, for a script.
+        #[arg(long, value_enum, default_value_t = ReportFormat::Table)]
+        format: ReportFormat,
+        /// A check that must pass, by its id, or each check of a group, by
+        /// `revision.*`, `session.*`, `tools.*` or `errors.*`; give it again,
+        /// or separate them with commas, for more. One that warns, fails,
+        /// only informs or was not made exits non-zero.
+        #[arg(long, value_delimiter = ',', value_parser = check_named)]
+        require: Vec<String>,
+        /// The server's command and its arguments, after `--`, for a server
+        /// over stdio. It is started once for each probe.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// TLS: on the gateway's own listeners, and towards upstreams.
     Tls {
         #[command(subcommand)]
@@ -353,6 +397,27 @@ enum Cmd {
     },
     /// Print the version and the MCP revisions this build speaks.
     Version,
+}
+
+/// How `mcpdef conform` prints its report.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReportFormat {
+    /// A line for each check, for people.
+    Table,
+    /// The whole report, as JSON, for a script.
+    Json,
+}
+
+/// A `--require`, as long as it names a check `mcpdef conform` makes.
+fn check_named(pattern: &str) -> Result<String, String> {
+    match mcpdef_conform::named(pattern).is_empty() {
+        false => Ok(pattern.to_string()),
+        true => Err(format!(
+            "it names no check: each is one of {}, or a group of them, by `revision.*`, \
+             `session.*`, `tools.*` or `errors.*`",
+            mcpdef_conform::CHECKS.join(", ")
+        )),
+    }
 }
 
 #[derive(Subcommand)]
@@ -961,6 +1026,25 @@ async fn run(cmd: Cmd) -> Result<()> {
         } => cmd_egress_show(&config),
         Cmd::Pin { config } => cmd_pin(&config).await,
         Cmd::DiffTools { config } => cmd_diff_tools(&config).await,
+        Cmd::Conform {
+            url,
+            server,
+            config,
+            timeout,
+            format,
+            require,
+            command,
+        } => {
+            let probed = match (url, server) {
+                (Some(url), _) => Probed::Url(url),
+                (None, Some(id)) => Probed::Server {
+                    config: config.unwrap_or_else(|| PathBuf::from("mcpdef.toml")),
+                    id,
+                },
+                (None, None) => Probed::Command(command),
+            };
+            cmd_conform(probed, Duration::from_secs(timeout), format, &require).await
+        }
         Cmd::Tls { cmd } => match cmd {
             TlsCmd::Init { config, new_ca } => cmd_tls_init(&config, new_ca),
             TlsCmd::Show { config } => cmd_tls_show(&config),
@@ -1031,6 +1115,122 @@ async fn cmd_pin(path: &Path) -> Result<()> {
         cfg.servers.len()
     );
     Ok(())
+}
+
+/// The server `mcpdef conform` probes.
+enum Probed {
+    /// At this URL.
+    Url(String),
+    /// The one this command starts.
+    Command(Vec<String>),
+    /// The `[[server]]` of the config at `config` whose id is `id`.
+    Server { config: PathBuf, id: String },
+}
+
+/// `mcpdef conform` — probe the server `probed` names, and print the report:
+/// a line for each check, or as JSON. It is printed on standard output
+/// whatever the server does, so that a script reads what it found, each
+/// secret a URL in it holds masked, and each argument of a command with a
+/// credential's shape. It fails when the server answered nothing at all, or
+/// when a check `require` names did not pass.
+async fn cmd_conform(
+    probed: Probed,
+    timeout: Duration,
+    format: ReportFormat,
+    require: &[String],
+) -> Result<()> {
+    use mcpdef_conform::{Plain, Target};
+    let mut options = mcpdef_conform::Options {
+        timeout,
+        ..mcpdef_conform::Options::default()
+    };
+    let report = match probed {
+        Probed::Server { config, id } => {
+            let cfg = Config::load(&config)?;
+            let s = cfg.servers.iter().find(|s| s.id == id).with_context(|| {
+                let ids: Vec<&str> = cfg.servers.iter().map(|s| s.id.as_str()).collect();
+                format!(
+                    "{} has no [[server]] with the id {id:?}: {}",
+                    config.display(),
+                    match ids.is_empty() {
+                        true => "it has none".to_string(),
+                        false => format!("it has {}", ids.join(", ")),
+                    }
+                )
+            })?;
+            warn(&cfg);
+            let probing = Probing::new(&cfg, s).await?;
+            options.binding = probing.binding();
+            options.name = Some(id);
+            mcpdef_conform::run_with(probing.target(), &probing, &options).await
+        }
+        // Its secrets are masked where it is shown, with the rest of what
+        // the report says.
+        Probed::Url(url) => mcpdef_conform::run(&Target::Http { url }, &options).await,
+        Probed::Command(command) => {
+            let shown = Target::Stdio {
+                command: redact_command(&command),
+            };
+            let target = Target::Stdio { command };
+            mcpdef_conform::run_with(&shown, &Plain(&target), &options).await
+        }
+    };
+    match format {
+        ReportFormat::Table => println!("{}", redact_urls(&report.to_string())),
+        ReportFormat::Json => {
+            let mut shown = serde_json::to_value(&report)?;
+            redact_strings(&mut shown);
+            println!("{}", serde_json::to_string_pretty(&shown)?);
+        }
+    }
+    if !report.reached() {
+        let newest = report
+            .revisions
+            .iter()
+            .rfind(|r| r.asked_with == mcpdef_core::method::INITIALIZE);
+        anyhow::bail!(
+            "the server answered nothing: asked for {}, it {}",
+            newest.map_or("", |r| r.revision.as_str()),
+            newest.map_or_else(String::new, |r| r.seen.to_string())
+        );
+    }
+    let required: Vec<&str> = require
+        .iter()
+        .flat_map(|pattern| mcpdef_conform::named(pattern))
+        .collect();
+    let unmet = report.unmet(&required);
+    if !unmet.is_empty() {
+        let said: Vec<String> = unmet
+            .iter()
+            .map(|check| format!("{} ({})", check.id, check.status))
+            .collect();
+        anyhow::bail!(
+            "{} of {} required did not pass: {}",
+            unmet.len(),
+            match required.len() {
+                1 => "the 1 check".to_string(),
+                n => format!("the {n} checks"),
+            },
+            said.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// `value`, each of its strings with the secrets of each URL in it masked,
+/// as [`redact_urls`] masks them: a string at a time, so that what is shown
+/// is JSON still.
+fn redact_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let std::borrow::Cow::Owned(shown) = redact_urls(text) {
+                *text = shown;
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_strings),
+        serde_json::Value::Object(members) => members.values_mut().for_each(redact_strings),
+        _ => {}
+    }
 }
 
 /// `mcpdef diff-tools` — compare current tool definitions against the pins,
@@ -3039,17 +3239,30 @@ fn validated(path: &Path, mut cfg: Config, profile_override: Option<String>) -> 
     if profile_override.is_some() {
         cfg.gateway.profile = profile_override;
     }
-    let errs = cfg.check(false).errors;
-    if !errs.is_empty() {
-        for e in &errs {
-            eprintln!("  ✗ {e}");
-        }
-        anyhow::bail!(
-            "invalid config; run `mcpdef validate --config {}`",
-            path.display()
-        );
-    }
+    invalid(path, &cfg.check(false).errors)?;
     Ok(cfg)
+}
+
+/// [`validated`], for hook and filter mode, which list no tools: what
+/// `tools/list` would show is not checked ([`Config::check_unlisted`]).
+fn validated_unlisted(path: &Path, cfg: Config) -> Result<Config> {
+    invalid(path, &cfg.check_unlisted(false).errors)?;
+    Ok(cfg)
+}
+
+/// Each of `errs`, on standard error, and then an error naming `path`, when
+/// there are any.
+fn invalid(path: &Path, errs: &[String]) -> Result<()> {
+    if errs.is_empty() {
+        return Ok(());
+    }
+    for e in errs {
+        eprintln!("  ✗ {e}");
+    }
+    anyhow::bail!(
+        "invalid config; run `mcpdef validate --config {}`",
+        path.display()
+    );
 }
 
 /// `mcpdef hook`: one decision, for the hook `client` runs. The event comes on
@@ -3182,7 +3395,8 @@ fn hook_read(
             .with_context(|| format!("entering the config's directory {}", dir.display()))?;
     }
     let (cfg, _, held) = load_held(&path, keys)?;
-    let errors = cfg.check(false).errors;
+    // A hook lists no tools: what a gateway would list is no error here.
+    let errors = cfg.check_unlisted(false).errors;
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("; "));
     }
@@ -3211,10 +3425,10 @@ fn cmd_hook_install(
     let config = std::fs::canonicalize(path)
         .with_context(|| format!("finding the config {}", path.display()))?;
     let (cfg, lock) = match bundle_trust {
-        None => (load_validated(&config, None)?, None),
+        None => (validated_unlisted(&config, Config::load(&config)?)?, None),
         Some(keys) => {
             let (keys, held, cfg) = hook_lock(keys, &config)?;
-            (validated(&config, cfg, None)?, Some((keys, held)))
+            (validated_unlisted(&config, cfg)?, Some((keys, held)))
         }
     };
     let program = std::env::current_exe().context("finding this mcpdef")?;
@@ -3828,7 +4042,8 @@ async fn cmd_filter(path: &Path, bundle_trust: Option<&Path>) -> Result<()> {
         .map(|keys| bundle_keys(keys, path))
         .transpose()?;
     let (cfg, _, held) = load_held(path, keys.as_ref())?;
-    let cfg = validated(path, cfg, None)?;
+    // Filter mode lists no tools: a client calls each by its server's name.
+    let cfg = validated_unlisted(path, cfg)?;
     let routes = mcpdef::filter::Routes::of(&cfg);
     if routes.is_empty() {
         anyhow::bail!(

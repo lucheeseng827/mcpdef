@@ -49,6 +49,15 @@ pub const GATEWAY_AGENT: &str = "mcpdef";
 /// The hash-chain anchor for the first record (64 hex zeros).
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// The format of the ledgers this release writes, and the newest it reads.
+/// A ledger says its format in its first record ([`Record::ledger_format`]),
+/// which a new ledger is given before anything is recorded in it. A ledger
+/// whose first record names none, as one 0.6.0 or before began, is format 1.
+pub const LEDGER_FORMAT: u64 = 1;
+
+/// The `kind` of the record that says a ledger's format.
+pub const LEDGER_KIND: &str = "ledger";
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
     #[error("io: {0}")]
@@ -64,6 +73,13 @@ pub enum AuditError {
     /// or replaced.
     #[error("the ledger is {len} bytes, and {read} had been read: it was cut short or replaced")]
     Shrunk { len: u64, read: u64 },
+    /// The ledger is of a format newer than this release reads: one a later
+    /// release began. Nothing is read from it, nor written to it.
+    #[error(
+        "the ledger is format {found}, and this MCPdef reads ledgers up to format \
+         {LEDGER_FORMAT}: a later release began it"
+    )]
+    NewerFormat { found: u64 },
 }
 
 /// One audit record. `seq` is monotonic from 0; `hash` chains to `prev_hash`.
@@ -169,6 +185,17 @@ pub struct Record {
     /// The call went to its server without the gateway.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub hook: Option<String>,
+    /// On a record of a request a per-caller server served, and of such a
+    /// server's instance opening or going down: which instance, the number
+    /// the gateway gave its connection, the same on every record of it while
+    /// the gateway runs.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub instance: Option<String>,
+    /// On the first record of a ledger, written before anything is recorded
+    /// in it (`kind = "ledger"`, `method = "format"`): the ledger's format,
+    /// [`LEDGER_FORMAT`] for one this release began.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ledger_format: Option<u64>,
     /// Members this release does not know, from a ledger a later one wrote.
     #[serde(flatten)]
     pub extra: Extra,
@@ -237,6 +264,11 @@ impl Record {
         if let Some(bundle) = &self.bundle {
             members.insert("bundle", canonical_json(&bundle.to_value()));
         }
+        if let Some(format) = self.ledger_format {
+            // As a release that does not know the member hashes it: a JSON
+            // number, held in its `extra`.
+            members.insert("ledger_format", canonical_json(&Value::from(format)));
+        }
         for (name, value) in self.extra.iter() {
             if !value.is_null() {
                 members.insert(name, canonical_json(value));
@@ -254,7 +286,7 @@ impl Record {
 
     /// The later members that are strings, by name, in the order the exports
     /// list them.
-    fn later_strings(&self) -> [(&'static str, &Option<String>); 10] {
+    fn later_strings(&self) -> [(&'static str, &Option<String>); 11] {
         [
             ("kind", &self.kind),
             ("uri", &self.uri),
@@ -266,6 +298,7 @@ impl Record {
             ("parent_id", &self.parent_id),
             ("tool_digest", &self.tool_digest),
             ("hook", &self.hook),
+            ("instance", &self.instance),
         ]
     }
 
@@ -534,6 +567,9 @@ pub struct Attrs {
     pub tool_digest: Option<String>,
     /// On a decision a client's hook asked for: the client.
     pub hook: Option<String>,
+    /// On a request a per-caller server's instance served, or the record of
+    /// one opening or going down: which instance.
+    pub instance: Option<String>,
 }
 
 /// How an upstream's tools changed when it listed them again: the names it
@@ -696,12 +732,14 @@ impl Ledger {
         let path = path.as_ref().to_path_buf();
         let mut opened = Ledger::attach(&path, durability)?;
         // As far as other writers have appended: its length under their lock,
-        // which none of them holds with a line half written. What they append
+        // which none of them holds with a line half written, and its format,
+        // which a first line half written could not say. What they append
         // after, the first write catches up with. The lock is not held for
         // the read, which a long ledger would make a long wait for them.
         let len = {
             let lock = fd_lock::RwLock::new(&*opened.file);
             let _turn = lock.read()?;
+            readable(&opened.file)?;
             opened.file.metadata()?.len()
         };
         let mut reader = BufReader::new((&*opened.file).take(len));
@@ -819,9 +857,43 @@ impl Ledger {
         let mut lock = fd_lock::RwLock::new(&*file);
         let _turn = lock.write()?;
         let len = file.metadata()?.len();
+        if self.seen == 0 && len > 0 {
+            // What another writer began: of a format it may not know.
+            readable(&file)?;
+        }
         if len != self.seen {
             self.catch_up(&file, len)?;
         }
+        if len == 0 && self.next_seq == 0 {
+            // A new ledger says its format before it records anything. One
+            // cut to nothing under a writer that holds its chain is not new:
+            // the chain goes on from its head, so that a check finds the cut.
+            let format = self.format_record();
+            self.put(&file, format)?;
+        }
+        let rec = self.stamped(entry);
+        self.put(&file, rec)
+    }
+
+    /// The record that says, first in a new ledger, which format it is.
+    fn format_record(&self) -> Record {
+        let mut rec = self.stamped(Entry {
+            agent: GATEWAY_AGENT.to_string(),
+            server: "(ledger)".to_string(),
+            method: Some("format".to_string()),
+            tool: None,
+            decision: Decision::Allow,
+            latency_ms: 0,
+            attrs: Attrs::default(),
+        });
+        rec.kind = Some(LEDGER_KIND.to_string());
+        rec.ledger_format = Some(LEDGER_FORMAT);
+        rec.hash = rec.compute_hash();
+        rec
+    }
+
+    /// `entry` as the next record: numbered, timed, and chained to the head.
+    fn stamped(&self, entry: Entry) -> Record {
         let Attrs {
             kind,
             uri,
@@ -838,6 +910,7 @@ impl Ledger {
             parent_id,
             tool_digest,
             hook,
+            instance,
         } = entry.attrs;
         let (rule, decision) = match &entry.decision {
             Decision::Allow => (rule, "allow".to_string()),
@@ -867,12 +940,19 @@ impl Ledger {
             parent_id,
             tool_digest,
             hook,
+            instance: instance.map(without_separator),
+            ledger_format: None,
             extra: Extra::default(),
             prev_hash: self.head.clone(),
             hash: String::new(),
         };
         rec.hash = rec.compute_hash();
+        rec
+    }
 
+    /// Write `rec` as the next line of `file`, which this writer has seen to
+    /// its end, and move the chain on to it.
+    fn put(&mut self, file: &File, rec: Record) -> Result<Record, AuditError> {
         // The line and its newline in one write, so that a reader sees a
         // partial line as rarely as it can; it never reads one as a record.
         // After a line that has none, a newline first: the record is a line
@@ -886,7 +966,7 @@ impl Ledger {
         (&*file).write_all(&line)?;
         (&*file).flush()?;
 
-        self.seen = len + line.len() as u64;
+        self.seen += line.len() as u64;
         self.newline_due = false;
         self.head = rec.hash.clone();
         self.next_seq += 1;
@@ -950,6 +1030,86 @@ fn last_record(file: &File, len: u64) -> std::io::Result<Option<Record>> {
         chunk.extend_from_slice(&tail);
         tail = chunk;
         start = from;
+    }
+}
+
+/// The format the ledger in `file` says it is, by its first record: that
+/// record's `ledger_format`, or 1 for a first record that names none, as one
+/// 0.6.0 or before began. `None` while the file holds no first record whole:
+/// it is empty or blank, or its first line is still being written. The
+/// record is read whole, however long, and the lines before it that every
+/// reader passes over as [`blank`], however many, are passed over. A record
+/// whole but for its newline is the first record all the same: a reader that
+/// takes a last line without one would take it. Read from its start,
+/// wherever the file's cursor is.
+pub(crate) fn format_in(file: &File) -> Result<Option<u64>, AuditError> {
+    const CHUNK: usize = 4096;
+    let len = file.metadata()?.len();
+    let (mut at, mut line, mut chunk) = (0, Vec::new(), vec![0u8; CHUNK]);
+    while at < len {
+        let n = (len - at).min(CHUNK as u64) as usize;
+        read_exact_at(file, &mut chunk[..n], at)?;
+        at += n as u64;
+        for &b in &chunk[..n] {
+            match b {
+                b'\n' if blank(&line) => line.clear(),
+                b'\n' => return Ok(Some(said(&line))),
+                _ => line.push(b),
+            }
+        }
+    }
+    // A last line with no newline: a record whole, or one still being written.
+    let whole = !blank(&line) && serde_json::from_slice::<de::IgnoredAny>(&line).is_ok();
+    Ok(whole.then(|| said(&line)))
+}
+
+/// Whether `line`, without its newline, holds no record: nothing but
+/// whitespace, as `str::trim` takes it, which every reader of a ledger passes
+/// over. A line that is not UTF-8 is not blank.
+pub(crate) fn blank(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
+}
+
+/// `line`, the first record a reader takes from a ledger, refused when it
+/// says a format newer than this release reads: checked as it is read, since
+/// a first record appended after the file was opened is the first all the
+/// same.
+pub(crate) fn first_record(line: &[u8]) -> Result<(), AuditError> {
+    match said(line) {
+        found if found > LEDGER_FORMAT => Err(AuditError::NewerFormat { found }),
+        _ => Ok(()),
+    }
+}
+
+/// The format a ledger's first record, `line`, says the ledger is: read from
+/// its members, not as a record, since what a later release's first record
+/// holds this one need not read.
+pub(crate) fn said(line: &[u8]) -> u64 {
+    serde_json::from_slice::<Value>(line)
+        .ok()
+        .filter(|rec| rec["kind"] == LEDGER_KIND)
+        .and_then(|rec| rec["ledger_format"].as_u64())
+        .unwrap_or(1)
+}
+
+/// Whether this release reads the ledger in `file`, as far as it can say yet:
+/// `Ok(true)` once its first record says a format no newer than
+/// [`LEDGER_FORMAT`], `Ok(false)` while it holds no first record whole, and
+/// [`AuditError::NewerFormat`] for one a later release began.
+pub(crate) fn readable(file: &File) -> Result<bool, AuditError> {
+    match format_in(file)? {
+        Some(found) if found > LEDGER_FORMAT => Err(AuditError::NewerFormat { found }),
+        settled => Ok(settled.is_some()),
+    }
+}
+
+/// The format of the ledger at `path`: what its first record says, or 1 if
+/// it says none. An absent ledger is a new one, of this release's format.
+pub fn ledger_format(path: impl AsRef<Path>) -> Result<u64, AuditError> {
+    match File::open(path.as_ref()) {
+        Ok(file) => Ok(format_in(&file)?.unwrap_or(1)),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LEDGER_FORMAT),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1140,6 +1300,10 @@ pub fn read_all(path: impl AsRef<Path>) -> Result<Vec<Record>, AuditError> {
         if line.trim().is_empty() {
             continue;
         }
+        // Of a format this release reads, by the first record taken.
+        if out.is_empty() {
+            first_record(line.as_bytes())?;
+        }
         let rec: Record = serde_json::from_str(&line).map_err(|e| AuditError::Corrupt {
             line: out.len() as u64,
             detail: e.to_string(),
@@ -1207,6 +1371,10 @@ pub fn verify_marked(
         let line = line?;
         if line.trim().is_empty() {
             continue;
+        }
+        // Of a format this release reads, by the first record taken.
+        if records == 0 {
+            first_record(line.as_bytes())?;
         }
         let rec: Record = serde_json::from_str(&line).map_err(|e| AuditError::Corrupt {
             line: records,
@@ -1672,6 +1840,41 @@ mod tests {
         }
     }
 
+    /// A release before the `instance` member reads it as a member it does
+    /// not know, into `extra`, and hashes it the same: a ledger this one
+    /// writes still verifies there.
+    #[test]
+    fn the_instance_hashes_as_a_release_that_does_not_know_it_hashes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut led = Ledger::open(dir.path().join("audit.log")).unwrap();
+        let mut e = entry("browser", "navigate", Decision::Allow);
+        e.attrs.instance = Some("7".into());
+        let written = led.append(e).unwrap();
+        assert!(
+            serde_json::to_string(&written)
+                .unwrap()
+                .contains(r#""instance":"7""#),
+            "{written:?}"
+        );
+
+        let mut older = written.clone();
+        let instance = older.instance.take().unwrap();
+        older.extra = Extra(BTreeMap::from([(
+            "instance".to_string(),
+            Value::String(instance),
+        )]));
+        assert_eq!(older.compute_hash(), written.hash);
+        assert_ne!(
+            Record {
+                instance: Some("8".into()),
+                ..written.clone()
+            }
+            .compute_hash(),
+            written.hash,
+            "the hash covers it"
+        );
+    }
+
     /// A release before the trace and digest members reads them as members
     /// it does not know, into `extra`, and hashes them the same: a ledger
     /// this one writes still verifies there.
@@ -1697,6 +1900,94 @@ mod tests {
         older.extra = Extra(unknown);
         assert_eq!(older.compute_hash(), written.hash);
         assert_eq!(written.compute_hash(), written.hash);
+    }
+
+    /// Blank lines before a ledger's first record, however many, do not hide
+    /// its format, nor does the record's length: a later release's, however
+    /// long, is read whole.
+    #[test]
+    fn a_ledgers_format_is_read_past_any_blank_lines_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        Ledger::open(&path)
+            .unwrap()
+            .append(entry("github", "list_issues", Decision::Allow))
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let blank = "\n".repeat(5000) + &" ".repeat(5000) + "\n";
+        std::fs::write(&path, format!("{blank}{text}")).unwrap();
+        assert_eq!(ledger_format(&path).unwrap(), LEDGER_FORMAT);
+        assert_eq!(read_all(&path).unwrap().len(), 2);
+        let newer = text.replacen("\"ledger_format\":1", "\"ledger_format\":2", 1);
+        std::fs::write(&path, format!("{blank}{newer}")).unwrap();
+        assert_eq!(ledger_format(&path).unwrap(), 2);
+        assert!(matches!(
+            read_all(&path),
+            Err(AuditError::NewerFormat { found: 2 })
+        ));
+        let padded = newer.replacen(
+            "\"ledger_format\":2",
+            &format!("\"ledger_format\":2,\"pad\":\"{}\"", "x".repeat(10_000)),
+            1,
+        );
+        std::fs::write(&path, &padded).unwrap();
+        assert_eq!(ledger_format(&path).unwrap(), 2);
+        std::fs::write(&path, "x".repeat(5000) + "\n").unwrap();
+        assert_eq!(ledger_format(&path).unwrap(), 1, "a line that is no record");
+        std::fs::write(&path, "\n\n{\"seq\":0").unwrap();
+        assert_eq!(ledger_format(&path).unwrap(), 1, "none whole yet");
+
+        // Whitespace a reader passes over, not only the ASCII a record may
+        // hold: a form feed, a vertical tab, an ideographic space.
+        for blank in ["\u{c}\n", "\u{b}\r\n", "\t\u{3000}\n"] {
+            std::fs::write(&path, format!("{blank}{newer}")).unwrap();
+            assert_eq!(ledger_format(&path).unwrap(), 2, "{blank:?}");
+            assert!(
+                matches!(read_all(&path), Err(AuditError::NewerFormat { found: 2 })),
+                "{blank:?}"
+            );
+            assert!(
+                matches!(verify(&path), Err(AuditError::NewerFormat { found: 2 })),
+                "{blank:?}"
+            );
+        }
+        // A first record whole but for its newline says the format too.
+        let header = newer.lines().next().unwrap();
+        std::fs::write(&path, format!("\n{header}")).unwrap();
+        assert_eq!(ledger_format(&path).unwrap(), 2);
+        assert!(matches!(
+            read_all(&path),
+            Err(AuditError::NewerFormat { found: 2 })
+        ));
+        assert!(matches!(
+            verify(&path),
+            Err(AuditError::NewerFormat { found: 2 })
+        ));
+    }
+
+    /// A release that does not know `ledger_format` keeps it in its `extra`,
+    /// and hashes the record that says a ledger's format as this one does: so
+    /// 0.6.0 verifies a ledger this release began.
+    #[test]
+    fn the_record_that_says_the_format_hashes_as_an_older_release_hashes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        Ledger::open(&path)
+            .unwrap()
+            .append(entry("github", "list_issues", Decision::Allow))
+            .unwrap();
+        let line = std::fs::read_to_string(&path).unwrap();
+        let first = line.lines().next().unwrap();
+        assert!(first.contains("\"ledger_format\":1"), "{first}");
+        let format: Record = serde_json::from_str(first).unwrap();
+        assert_eq!(format.compute_hash(), format.hash);
+        let mut older = format.clone();
+        older.ledger_format = None;
+        older.extra = Extra(BTreeMap::from([(
+            "ledger_format".to_string(),
+            Value::from(LEDGER_FORMAT),
+        )]));
+        assert_eq!(older.compute_hash(), format.hash);
     }
 
     #[test]
@@ -1725,15 +2016,26 @@ mod tests {
             assert_eq!(led.head(), r1.hash);
         }
 
-        assert_eq!(r0.seq, 0);
-        assert_eq!(r0.prev_hash, GENESIS);
-        assert_eq!(r1.seq, 1);
+        // A new ledger's first record says its format, and chains to genesis;
+        // what is recorded follows it.
+        let format = read_all(&path).unwrap().remove(0);
+        assert_eq!((format.seq, format.prev_hash.as_str()), (0, GENESIS));
+        assert_eq!(
+            (format.kind.as_deref(), format.method.as_deref()),
+            (Some(LEDGER_KIND), Some("format"))
+        );
+        assert_eq!(format.ledger_format, Some(LEDGER_FORMAT));
+        assert_eq!(format.hash, format.compute_hash());
+        assert_eq!(r0.seq, 1);
+        assert_eq!(r0.prev_hash, format.hash);
+        assert_eq!(r1.seq, 2);
         assert_eq!(r1.prev_hash, r0.hash);
 
         let report = verify(&path).unwrap();
         assert!(report.ok());
-        assert_eq!(report.records, 2);
+        assert_eq!(report.records, 3);
         assert_eq!(report.head, r1.hash);
+        assert_eq!(ledger_format(&path).unwrap(), LEDGER_FORMAT);
     }
 
     #[test]
@@ -1751,7 +2053,7 @@ mod tests {
         let second = led
             .append(entry("github", "get_issue", Decision::Allow))
             .unwrap();
-        assert_eq!((second.seq, second.prev_hash), (1, first.hash));
+        assert_eq!((second.seq, second.prev_hash), (2, first.hash));
         assert!(verify(&path).unwrap().ok());
     }
 
@@ -1766,12 +2068,12 @@ mod tests {
             .append(entry("github", "list_issues", Decision::Allow))
             .unwrap();
         let mut led = Ledger::open_with(&path, Durability::Fsync).unwrap();
-        assert_eq!((led.head(), led.next_seq()), (first.hash.as_str(), 1));
+        assert_eq!((led.head(), led.next_seq()), (first.hash.as_str(), 2));
         led.append(entry("github", "get_issue", Decision::Allow))
             .unwrap();
         let report = verify(&path).unwrap();
         assert!(report.ok());
-        assert_eq!(report.records, 2);
+        assert_eq!(report.records, 3);
     }
 
     #[test]
@@ -1805,11 +2107,12 @@ mod tests {
             seqs.push(task.await.unwrap().seq);
         }
         seqs.sort_unstable();
-        assert_eq!(seqs, (0..32).collect::<Vec<u64>>());
+        // After the record that says the ledger's format.
+        assert_eq!(seqs, (1..33).collect::<Vec<u64>>());
         let report = verify(&path).unwrap();
         assert!(report.ok());
-        assert_eq!(report.records, 32);
-        assert_eq!(handle.written(), (32, report.head));
+        assert_eq!(report.records, 33);
+        assert_eq!(handle.written(), (33, report.head));
     }
 
     /// A gateway's tests, and `mcpdef call`, run on one thread: the blocking
@@ -1823,8 +2126,8 @@ mod tests {
             .append(entry("s", "t", Decision::Allow))
             .await
             .unwrap();
-        assert_eq!(rec.seq, 0);
-        assert_eq!(handle.written(), (1, rec.hash));
+        assert_eq!(rec.seq, 1);
+        assert_eq!(handle.written(), (2, rec.hash));
     }
 
     #[test]
@@ -1841,11 +2144,11 @@ mod tests {
         }
         let mut led = Ledger::open(&path).unwrap();
         assert_eq!(led.head(), first_head);
-        assert_eq!(led.next_seq(), 1);
+        assert_eq!(led.next_seq(), 2);
         let r = led
             .append(entry("files", "read_file", Decision::Allow))
             .unwrap();
-        assert_eq!(r.seq, 1);
+        assert_eq!(r.seq, 2);
         assert_eq!(r.prev_hash, first_head);
         assert!(verify(&path).unwrap().ok());
     }
@@ -1863,15 +2166,16 @@ mod tests {
             led.append(entry("github", "list_issues", Decision::Allow))
                 .unwrap();
         }
-        // Rewrite record 1's tool — its stored hash no longer matches its fields.
+        // Rewrite record 2's tool — its stored hash no longer matches its
+        // fields. Record 0 says the ledger's format.
         let content = std::fs::read_to_string(&path).unwrap();
         let mut lines: Vec<String> = content.lines().map(String::from).collect();
-        lines[1] = lines[1].replace("get_file_contents", "exfiltrate_secrets");
+        lines[2] = lines[2].replace("get_file_contents", "exfiltrate_secrets");
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
 
         let report = verify(&path).unwrap();
         assert!(!report.ok());
-        assert_eq!(report.broken_at, Some(1));
+        assert_eq!(report.broken_at, Some(2));
     }
 
     #[test]
@@ -1884,10 +2188,12 @@ mod tests {
                 led.append(entry("github", tool, Decision::Allow)).unwrap();
             }
         }
+        // Its format first.
         let all = read_all(&path).unwrap();
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[0].tool.as_deref(), Some("a"));
-        assert_eq!(all[2].seq, 2);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].ledger_format, Some(LEDGER_FORMAT));
+        assert_eq!(all[1].tool.as_deref(), Some("a"));
+        assert_eq!(all[3].seq, 3);
 
         let last_two = tail(&path, 2).unwrap();
         assert_eq!(last_two.len(), 2);
@@ -1895,7 +2201,7 @@ mod tests {
         assert_eq!(last_two[1].tool.as_deref(), Some("c"));
 
         // n larger than the ledger returns all of it; absent file → empty.
-        assert_eq!(tail(&path, 99).unwrap().len(), 3);
+        assert_eq!(tail(&path, 99).unwrap().len(), 4);
         assert!(read_all(dir.path().join("missing.log")).unwrap().is_empty());
     }
 
@@ -2020,11 +2326,12 @@ mod tests {
             sealed_head = led.head().to_string(); // seal head + count out-of-band
             sealed_count = led.next_seq();
         }
-        assert_eq!(sealed_count, 3);
+        // Three, after the record that says the ledger's format.
+        assert_eq!(sealed_count, 4);
 
         // Drop the last record: the remaining chain is still internally valid.
         let content = std::fs::read_to_string(&path).unwrap();
-        let kept: Vec<&str> = content.lines().take(2).collect();
+        let kept: Vec<&str> = content.lines().take(3).collect();
         std::fs::write(&path, kept.join("\n") + "\n").unwrap();
 
         // Plain verify is fooled — the truncated chain verifies clean.
@@ -2033,7 +2340,7 @@ mod tests {
         // verify_against catches it against the sealed head + count.
         let report = verify_against(&path, &sealed_head, sealed_count).unwrap();
         assert!(!report.ok());
-        assert_eq!(report.records, 2);
+        assert_eq!(report.records, 3);
     }
 
     /// Every later member, plus two a later release might add (one nested, its
@@ -2190,32 +2497,32 @@ mod tests {
             led.append(entry("github", "get_issue", Decision::Allow))
                 .unwrap();
         }
-        // What the later writer would have produced for record 1.
+        // What the later writer would have produced for record 2, the last.
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines: Vec<String> = text.lines().map(String::from).collect();
-        let mut rec: Record = serde_json::from_str(&lines[1]).unwrap();
+        let mut rec: Record = serde_json::from_str(&lines[2]).unwrap();
         rec.extra = serde_json::from_value(serde_json::json!({
             "config": "sha256:abc",
             "approval": { "by": "carol", "ticket": 42 },
         }))
         .unwrap();
         rec.hash = rec.compute_hash();
-        lines[1] = serde_json::to_string(&rec).unwrap();
+        lines[2] = serde_json::to_string(&rec).unwrap();
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
 
         let report = verify(&path).unwrap();
         assert!(report.ok(), "broken at {:?}", report.broken_at);
         let back = read_all(&path).unwrap();
         assert_eq!(
-            back[1].extra.get("config"),
+            back[2].extra.get("config"),
             Some(&Value::from("sha256:abc"))
         );
-        assert_eq!(back[1], rec);
+        assert_eq!(back[2], rec);
 
-        let mut member: Value = serde_json::from_str(&lines[1]).unwrap();
+        let mut member: Value = serde_json::from_str(&lines[2]).unwrap();
         member.as_object_mut().unwrap().remove("approval");
-        lines[1] = member.to_string();
+        lines[2] = member.to_string();
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-        assert_eq!(verify(&path).unwrap().broken_at, Some(1));
+        assert_eq!(verify(&path).unwrap().broken_at, Some(2));
     }
 }

@@ -95,7 +95,13 @@ impl Setup {
     async fn new(config: &str, answer: Answer) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcpdef.toml");
-        std::fs::write(&path, format!("[gateway]\n{config}")).unwrap();
+        // As their servers name them, unless the test says otherwise: what
+        // is tested here is what a server asks, not how its tools are named.
+        let names = match config.contains("tool_namespace") {
+            true => "",
+            false => "tool_namespace = \"off\"\n",
+        };
+        std::fs::write(&path, format!("[gateway]\n{names}{config}")).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.validate(), Vec::<String>::new());
         let ledger = Ledger::open(dir.path().join("audit.log")).unwrap();
@@ -517,6 +523,41 @@ async fn a_read_or_a_prompt_may_ask_too() {
     assert_eq!(uris, vec![Some("file:///people/ada".to_string()); 2]);
 }
 
+/// A read that asks for input keeps at most 2048 bytes of its URI, passed
+/// back or refused: in its record, and in the refusal's reason.
+#[tokio::test]
+async fn a_read_that_asks_keeps_at_most_2048_bytes_of_its_uri() {
+    let s = Setup::new(
+        &server("resources = [\"file:///people/**\"]"),
+        always(asks_name()),
+    )
+    .await;
+    let uri = format!("file:///people/{}", "x".repeat(5000));
+    let can_elicit = meta(json!({ "elicitation": {} }));
+    let read = s
+        .send(
+            1,
+            method::RESOURCES_READ,
+            json!({ "uri": uri, "_meta": can_elicit }),
+        )
+        .await;
+    assert_eq!(read.result, Some(asks_name()));
+    let legacy = s
+        .send(2, method::RESOURCES_READ, json!({ "uri": uri }))
+        .await;
+    let error = legacy.error.unwrap();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(&uri[..2048]), "{message}");
+    assert!(!message.contains(&uri[..2049]), "the reason names it whole");
+    let uris: Vec<Option<String>> = read_all(s.dir.path().join("audit.log"))
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_deref() == Some(method::RESOURCES_READ))
+        .map(|r| r.uri)
+        .collect();
+    assert_eq!(uris, vec![Some(uri[..2048].to_string()); 2]);
+}
+
 /// What a server asks the client's model is written by the server, and read
 /// by the model: it is scanned, as a tool result is.
 #[tokio::test]
@@ -567,7 +608,7 @@ async fn a_legacy_server_asking_its_client_is_answered_at_once() {
     std::fs::write(
         &path,
         format!(
-            "[gateway]\naudit = {audit:?}\n\n[[server]]\nid = \"old\"\ntransport = \
+            "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n\n[[server]]\nid = \"old\"\ntransport = \
              \"stdio\"\ncommand = [{MOCK:?}, \"--asks\"]\n"
         ),
     )
@@ -624,7 +665,7 @@ async fn an_elicitation_round_trips_over_http() {
     std::fs::write(
         &path,
         format!(
-            "[gateway]\naudit = {audit:?}\nwire = \"dual\"\n\n[[server]]\nid = \"mock\"\n\
+            "[gateway]\naudit = {audit:?}\nwire = \"dual\"\ntool_namespace = \"off\"\n\n[[server]]\nid = \"mock\"\n\
              transport = \"stdio\"\nspec = \"2026-07-28\"\ncommand = [{MOCK:?}, \"--modern\", \
              \"--mrtr\"]\n"
         ),

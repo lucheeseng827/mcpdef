@@ -25,13 +25,22 @@ const KEY_PEM: &str = include_str!("../../mcpdef-auth/src/testdata/test_priv.pem
 /// The key's id in that JWKS.
 const KID: &str = "test-key-1";
 
-/// A token for the subject `mcpdef-bench`, good for `lifetime`.
+/// The subject of [`token`]: the caller every timed call is made as.
+pub const SUBJECT: &str = "mcpdef-bench";
+
+/// A token for the subject [`SUBJECT`], good for `lifetime`.
 pub fn token(lifetime: Duration) -> Result<String> {
+    token_for(SUBJECT, lifetime)
+}
+
+/// A token for `subject`, good for `lifetime`: another caller, to a gateway
+/// that tells its callers apart by their token's subject.
+pub fn token_for(subject: &str, lifetime: Duration) -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(KID.into());
     let claims = json!({
-        "sub": "mcpdef-bench",
+        "sub": subject,
         "iss": ISSUER,
         "aud": RESOURCE,
         "iat": now,
@@ -61,6 +70,6 @@ mod tests {
         let claims = decode::<serde_json::Value>(&token, &key, &validation)
             .unwrap()
             .claims;
-        assert_eq!(claims["sub"], "mcpdef-bench");
+        assert_eq!(claims["sub"], SUBJECT);
     }
 }

@@ -140,14 +140,18 @@ async fn what_a_server_offers_and_no_list_exposes_is_named() {
     assert!(out.status.success(), "{text}");
 }
 
-/// Two servers that allow every tool: the config cannot know they share a
-/// name, and running them shows it.
+/// Two servers that allow every tool, listed as their servers name them: the
+/// config cannot know they share a name, and running them shows it.
 #[tokio::test]
 async fn a_tool_two_servers_offer_is_named_once_they_run() {
     let every = |id: &str| {
         format!("\n[[server]]\nid = \"{id}\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}]\ntools = [\"*\"]\n")
     };
-    let f = Fixture::new(&format!("{}{}", every("a"), every("b")));
+    let f = Fixture::new(&format!(
+        "tool_namespace = \"off\"\n{}{}",
+        every("a"),
+        every("b")
+    ));
     let out = f.doctor().await;
     let text = report(&out);
     assert!(

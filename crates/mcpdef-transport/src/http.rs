@@ -55,6 +55,20 @@ pub enum HttpKind {
     Auto,
     /// Force the legacy `2024-11-05` HTTP+SSE bridge (config `transport = "sse"`).
     Legacy,
+    /// Streamable HTTP alone: the first request's refusal is that request's
+    /// answer, and no reason to try the 2024-11-05 bridge. What `mcpdef
+    /// conform` asks with, once it knows the server's binding.
+    Streamable,
+}
+
+/// Which binding an [`HttpClient`] settled on, at its first send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// Streamable HTTP: one endpoint, and a POST for each message.
+    Streamable,
+    /// The 2024-11-05 HTTP+SSE bridge: a stream it opens with a `GET`, and
+    /// the URL the stream names to post to.
+    Sse,
 }
 
 /// The `x-mcp-header` annotations of an upstream's tools, by tool name: the
@@ -705,6 +719,13 @@ impl HttpClient {
         Self::new(url, HttpKind::Legacy)
     }
 
+    /// Streamable HTTP, with no fallback to the legacy bridge: a first
+    /// request refused with a `400`, `404` or `405` and no JSON-RPC answer
+    /// fails with that status, and the endpoint is kept for the next.
+    pub fn streamable_only(url: impl Into<String>) -> Result<Self, TransportError> {
+        Self::new(url, HttpKind::Streamable)
+    }
+
     /// Override the egress/SSRF policy for this upstream. Default is
     /// [`EgressPolicy::default`] — private/loopback allowed, HTTPS required for
     /// public hosts, cloud-metadata/link-local always blocked. Must be set
@@ -741,6 +762,58 @@ impl HttpClient {
         self
     }
 
+    /// Which binding the connection settled on: `None` before its first
+    /// send, and once it has failed.
+    pub fn binding(&self) -> Option<Binding> {
+        match &self.state {
+            State::Modern(_) => Some(Binding::Streamable),
+            State::Legacy { .. } => Some(Binding::Sse),
+            State::Init { .. } | State::Failed => None,
+        }
+    }
+
+    /// The `Mcp-Session-Id` each request is sent under: the one the server
+    /// gave the connection, unless [`set_session_id`](Self::set_session_id)
+    /// replaced it. `None` while there is none, and on the 2024-11-05
+    /// bridge, which has no such header.
+    pub fn session_id(&self) -> Option<String> {
+        match &self.state {
+            State::Modern(streamable) => streamable
+                .session_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            _ => None,
+        }
+    }
+
+    /// Send each request after this under `session`, or under none, in place
+    /// of the session the server gave: how `mcpdef conform` asks a server
+    /// whether it requires the session it gave, and what it does with one it
+    /// never gave. It changes nothing before the first send, or on the
+    /// 2024-11-05 bridge.
+    pub fn set_session_id(&self, session: Option<String>) {
+        if let State::Modern(streamable) = &self.state {
+            *streamable
+                .session_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = session;
+        }
+    }
+
+    /// End the session the server gave the connection, as the revision asks a
+    /// client that no longer needs one: a `DELETE` to the endpoint under its
+    /// `Mcp-Session-Id`, with the connection's credentials. The status the
+    /// server answered with: a `405` says it lets no client end one. `None`,
+    /// with nothing sent, when there is no session, and on the 2024-11-05
+    /// bridge. Either way the connection has no session after.
+    pub async fn end_session(&self) -> Result<Option<u16>, TransportError> {
+        match &self.state {
+            State::Modern(streamable) => streamable.end_session().await,
+            _ => Ok(None),
+        }
+    }
+
     /// Validate `url` against the egress policy and DNS-pin the client to the
     /// validated addresses. Errors (SSRF block) propagate to the caller before
     /// any request is sent. Re-pinning the same host is a no-op.
@@ -775,9 +848,9 @@ impl HttpClient {
             self.auth.clone(),
             self.watch.clone(),
         ));
-        endpoint_rx
-            .await
-            .map_err(|_| TransportError::Decode("legacy SSE closed before `endpoint` event".into()))
+        endpoint_rx.await.map_err(|_| {
+            TransportError::Decode("legacy SSE closed before `endpoint` event".into())
+        })?
     }
 
     async fn legacy_post(&self, post_url: &str, msg: &Message) -> Result<(), TransportError> {
@@ -915,6 +988,41 @@ impl Transport for HttpClient {
                     };
                     self.legacy_post(&post_url, &msg).await?;
                 }
+                HttpKind::Streamable => {
+                    let post = post_to(
+                        &self.client,
+                        &url,
+                        None,
+                        None,
+                        self.auth.as_deref(),
+                        &msg,
+                        &self.watch,
+                        &self.params,
+                        &HeaderMap::new(),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    let status = post.status;
+                    // What a refusal settles, as in the `Auto` arm: no revision.
+                    let protocol_version = status
+                        .is_success()
+                        .then(|| negotiated_version(&msg, &post.messages))
+                        .flatten();
+                    let answered =
+                        status.is_success() || post.messages.iter().any(Message::is_response);
+                    if answered {
+                        for m in post.messages {
+                            let _ = self.inbound_tx.send(Ok(m));
+                        }
+                    }
+                    self.state = self.adopt(url.clone(), post.session_id, protocol_version);
+                    if !answered {
+                        return Err(TransportError::Http(format!(
+                            "Streamable HTTP POST to {url} returned {status}"
+                        )));
+                    }
+                }
             }
             return Ok(());
         }
@@ -951,6 +1059,13 @@ impl Transport for HttpClient {
             State::Modern(streamable) => Some(Arc::clone(streamable) as Arc<dyn Exchange>),
             _ => None,
         }
+    }
+
+    /// Over Streamable HTTP, whether the server named a session. Before the
+    /// first send nothing is known; the 2024-11-05 bridge's stream is a
+    /// session of its own, and says nothing here.
+    fn session_given(&self) -> Option<bool> {
+        matches!(self.state, State::Modern(_)).then(|| self.session_id().is_some())
     }
 
     /// An HTTPS upstream's watch. A plain-HTTP one has no certificate to
@@ -1133,6 +1248,10 @@ impl Exchange for Streamable {
     fn ask_with(&self, asks: crate::Asks) {
         self.asker.set(asks);
     }
+
+    async fn end_session(&self) -> Result<Option<u16>, TransportError> {
+        Streamable::end_session(self).await
+    }
 }
 
 /// How long the POST of an answer to a request the server sent may take
@@ -1236,6 +1355,44 @@ impl Streamable {
         if let Ok(Ok(resp)) = tokio::time::timeout(ANSWER_WITHIN, posted).await {
             self.watch.observe(&resp);
         }
+    }
+
+    /// End the session the server gave: a `DELETE` to the endpoint under its
+    /// `Mcp-Session-Id`, and the revision its `initialize` settled. The
+    /// session is forgotten whatever the server answers. The status it
+    /// answered with, or `None` when there was no session to end.
+    async fn end_session(&self) -> Result<Option<u16>, TransportError> {
+        let Some(session) = self
+            .session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(None);
+        };
+        let protocol_version = self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("mcp-session-id"),
+            header_value(&session)?,
+        );
+        if let Some(version) = &protocol_version {
+            headers.insert(
+                header_name(wire::header::PROTOCOL_VERSION)?,
+                header_value(version)?,
+            );
+        }
+        let resp = send_authorized(self.auth.as_deref(), &self.endpoint, &|mut sent| {
+            sent.extend(headers.clone());
+            self.client.delete(&self.endpoint).headers(sent)
+        })
+        .await?;
+        self.watch.observe(&resp);
+        Ok(Some(resp.status().as_u16()))
     }
 
     /// The standalone `GET` stream of a 2025-11-25 endpoint, under the
@@ -1681,7 +1838,7 @@ async fn legacy_sse_loop(
     url: String,
     inbound: UnboundedSender<Inbound>,
     last_event_id: Arc<Mutex<Option<String>>>,
-    mut endpoint_tx: Option<oneshot::Sender<String>>,
+    mut endpoint_tx: Option<oneshot::Sender<Result<String, TransportError>>>,
     auth: Option<Arc<dyn RequestAuth>>,
     watch: TlsWatch,
 ) {
@@ -1744,9 +1901,23 @@ async fn legacy_sse_loop(
                 }
                 if ev.event.as_deref() == Some("endpoint") {
                     let post_url = resolve_url(&url, ev.data.trim());
-                    if let Some(tx) = endpoint_tx.take() {
-                        let _ = tx.send(post_url);
+                    let Some(tx) = endpoint_tx.take() else {
+                        continue;
+                    };
+                    // Each message, and the credentials it carries, goes to
+                    // the origin the stream was opened at, and to no other:
+                    // a stream could otherwise have them sent to any host it
+                    // names, and over plain HTTP from an HTTPS stream.
+                    if !same_origin(&url, &post_url) {
+                        let _ = tx.send(Err(TransportError::Egress(format!(
+                            "the legacy SSE stream at {} names {} to post to, and a message \
+                             goes only to the stream's own origin",
+                            origin_of(&url),
+                            origin_of(&post_url)
+                        ))));
+                        return;
                     }
+                    let _ = tx.send(Ok(post_url));
                 } else {
                     // "message" or a default event → a JSON-RPC frame. Drop a
                     // replayed event after resumption (a server redelivering an
@@ -1804,6 +1975,24 @@ fn parse_message(data: &str) -> Option<Message> {
         return None;
     }
     Message::from_json_line(trimmed).ok()
+}
+
+/// Whether `a` and `b` are of one origin: the same scheme, host and port, a
+/// scheme's default port written or not.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// `url`'s origin, its scheme, host and port, and nothing else of it: no
+/// login, path or query.
+fn origin_of(url: &str) -> String {
+    url::Url::parse(url).map_or_else(
+        |_| "a URL that does not parse".to_string(),
+        |url| url.origin().ascii_serialization(),
+    )
 }
 
 /// Resolve an SSE `endpoint` value against the SSE URL's origin. Absolute URLs
@@ -2228,6 +2417,32 @@ mod tests {
             "held {} bytes",
             p.held_most
         );
+    }
+
+    /// An origin is a scheme, a host and a port: a stream's messages go to
+    /// its own alone, so neither another host or port, nor plain HTTP from
+    /// HTTPS, is one.
+    #[test]
+    fn an_origin_is_its_scheme_host_and_port() {
+        for (a, b) in [
+            ("https://h/sse", "https://h/messages?s=1"),
+            ("https://h/sse", "https://h:443/messages"),
+            ("http://h:9/sse", "http://h:9/messages"),
+            ("https://H/sse", "https://h/messages"),
+        ] {
+            assert!(same_origin(a, b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("https://h/sse", "http://h/messages"),
+            ("https://h/sse", "https://other/messages"),
+            ("http://h:9/sse", "http://h:10/messages"),
+            ("https://h/sse", "not a url"),
+            ("not a url", "not a url"),
+        ] {
+            assert!(!same_origin(a, b), "{a} {b}");
+        }
+        assert_eq!(origin_of("https://u:p@h:443/sse?key=k"), "https://h");
+        assert_eq!(origin_of("http://10.0.0.5:8080/m"), "http://10.0.0.5:8080");
     }
 
     #[test]

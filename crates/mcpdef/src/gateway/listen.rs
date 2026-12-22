@@ -610,13 +610,26 @@ impl Gateway {
         let place = {
             let mut listeners = lock(&self.inner.listeners);
             let now = self.inner.governance.load();
-            let revoked = caller
-                .key
-                .is_some_and(|key| !now.keys.iter().any(|issued| issued.digest == key));
-            if revoked {
+            // Its key gone, or a role it came with that its key no longer
+            // holds: let in as a reload took it.
+            let taken = caller.key.and_then(|digest| {
+                let roles = caller.principal.as_ref().map_or(&[][..], |p| &p.roles[..]);
+                match now.keys.iter().find(|issued| issued.digest == digest) {
+                    None => Some("the client key it came with is no longer issued".to_string()),
+                    Some(key) if roles.iter().any(|role| !key.roles.contains(role)) => {
+                        Some(format!(
+                            "the client key it came with, {}, no longer holds every role it \
+                             came with",
+                            key.name
+                        ))
+                    }
+                    Some(_) => None,
+                }
+            });
+            if let Some(reason) = taken {
                 Err(Decision::Deny {
                     rule: "key-revoked".into(),
-                    reason: "the client key it came with is no longer issued".into(),
+                    reason,
                 })
             } else if listeners.open.len() >= now.max_subscriptions {
                 Err(Decision::Deny {
@@ -727,7 +740,10 @@ impl Gateway {
             Some((dec, server, kept))
         })?;
         let slot = &g.upstreams[index];
-        if !slot.conn.as_deref().is_some_and(tells) {
+        // A per-caller server's resources are its callers' instances', and a
+        // stream holds no subscription on one: it hears nothing of it, as of
+        // a server that tells of no change to a resource.
+        if slot.instances.is_some() || !slot.conn.as_deref().is_some_and(tells) {
             return Err(None);
         }
         Ok((slot.id.clone(), uri.as_str().to_string()))
@@ -823,17 +839,30 @@ impl Gateway {
     }
 
     /// End each listen stream in `listeners` whose caller came with a client
-    /// key `keys` does not issue. [`set_keys`](Gateway::set_keys) calls it
-    /// under the registry's lock, where a stream is let in against the keys
-    /// in force too, and before it publishes `keys`: a sweep that comes late
-    /// cannot end a stream newer keys let in, and a stream let in as its key
-    /// is taken away is either ended here or refused.
-    pub(super) fn end_revoked(&self, listeners: &Listeners, keys: &[IssuedKey]) {
+    /// key that `keys`, taking the place of `before`, does not issue, or
+    /// issues without a role `before` gave it. [`set_keys`](Gateway::set_keys)
+    /// calls it under the registry's lock, where a stream is let in against
+    /// the keys in force too, and before it publishes `keys`: a sweep that
+    /// comes late cannot end a stream newer keys let in, and a stream let in
+    /// as its key, or a role of it, is taken away is either ended here or
+    /// refused.
+    pub(super) fn end_revoked(
+        &self,
+        listeners: &Listeners,
+        before: &[IssuedKey],
+        keys: &[IssuedKey],
+    ) {
+        let taken = |digest: [u8; 32]| {
+            let find =
+                |keys: &[IssuedKey]| keys.iter().find(|issued| issued.digest == digest).cloned();
+            match (find(before), find(keys)) {
+                (_, None) => true,
+                (Some(was), Some(now)) => was.roles.iter().any(|role| !now.roles.contains(role)),
+                (None, Some(_)) => false,
+            }
+        };
         for opened in listeners.open.values() {
-            if opened
-                .key
-                .is_some_and(|key| !keys.iter().any(|issued| issued.digest == key))
-            {
+            if opened.key.is_some_and(taken) {
                 // What it is told of before its end is what had changed by
                 // now, its key still issued: a change after is not its to
                 // hear of. The cut is taken under its end's lock, which its

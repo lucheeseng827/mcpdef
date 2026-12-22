@@ -15,7 +15,7 @@
 #   mcpdef run        --config mcpdef.example.toml    # serve the client over stdio
 #   mcpdef run --http --config mcpdef.example.toml    # serve clients over Streamable HTTP
 #   mcpdef up         --config mcpdef.example.toml    # shorthand for `run --http`
-#   mcpdef call list_issues --args '{}' --config mcpdef.example.toml   # one-shot governed tool call
+#   mcpdef call github__list_issues --args '{}' --config mcpdef.example.toml   # one-shot governed tool call
 
 [gateway]
 listen = "127.0.0.1:7878"          # bind addr for `mcpdef run --http` (loopback by default)
@@ -58,10 +58,11 @@ audit  = "./mcpdef-audit/audit.log"  # append-only, hash-linked ledger
                                    #   in the clear. Refused at `validate`, at start and at a reload;
                                    #   and an upstream that does not open fails the start.
                                    #   `mcpdef validate --strict` makes the same check, for CI.
-# tool_namespace = "prefix"        # list each tool as `<prefix>__<name>` (`github__list_issues`),
-                                   #   the prefix a server's `prefix` or else its id. Off by default:
-                                   #   each tool as its server names it, and a name two servers offer
-                                   #   listed once, from the first, with a warning (an error if strict).
+tool_namespace = "prefix"          # list each tool as `<prefix>__<name>` (`github__list_issues`),
+                                   #   and call it so: the prefix a server's `prefix`, or else its id.
+                                   #   The default. "off" lists each as its server names it, and a
+                                   #   name two servers offer once, from the first, with a warning (an
+                                   #   error if strict).
 
 # Availability: token-bucket rate limits on tools/call (ARCHITECTURE §5b). Over-limit
 # calls get a tool-error result + a `rate-limited` audit event (the stdio analog of a 429).
@@ -302,8 +303,8 @@ deny      = ["write_*"]             # appended to the profile's deny set
 id        = "remote-tools"
 transport = "streamable-http"
 url       = "https://mcp.internal.example/mcp"
-tools     = ["web_search", "fetch"]   # not `search`: `files` above offers that name
-# prefix    = "remote"             # its tools' prefix with tool_namespace = "prefix"
+tools     = ["web_search", "fetch"]
+# prefix    = "remote"             # its tools' prefix (`remote__fetch`); unset, its id
 # max_inflight = 16                # calls that may wait on this upstream at once (1 for wasm)
 # Its own TLS profile, over [gateway.upstream_tls]:
 # [server.tls]

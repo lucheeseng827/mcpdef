@@ -896,6 +896,79 @@ resource_grants = ["fs:file:///srv/docs/**"]
     );
 }
 
+/// The ledger keeps at most 2048 bytes of the URI of a read it refused,
+/// whatever refused it, and the refusal's reason names no more of it: the
+/// caller chose it. As for a URI that does not parse.
+#[tokio::test]
+async fn a_refused_read_keeps_at_most_2048_bytes_of_its_uri() {
+    let config = format!(
+        "{}{}{}",
+        server("fs", r#"resources = ["file:///srv/**"]"#),
+        server("leak", r#"resources = ["file:///leak/**"]"#),
+        r#"
+[[policy]]
+name   = "no-secret-files"
+effect = "deny"
+uris   = ["file:///srv/secret/**"]
+
+[[policy]]
+name     = "masks"
+effect   = "transform"
+uris     = ["file:///srv/masked/**"]
+on_error = "deny"
+result   = [{ mask = "n" }]
+
+[[role]]
+name            = "reader"
+resource_grants = ["fs:file:///srv/**", "leak:file:///leak/**"]
+
+[gateway.inspect]
+mode = "enforce"
+"#
+    );
+    // What a read holds, where no mask can apply: a number.
+    let numbered = Serves {
+        text: Some(json!({ "n": 7 }).to_string()),
+        ..Serves::default()
+    };
+    // An AWS access-key id's shape, put together here so no source file holds it.
+    let leaky = Serves {
+        text: Some(format!(
+            "aws_access_key_id = {}{}",
+            "AKIA", "IOSFODNN7EXAMPLE"
+        )),
+        ..Serves::default()
+    };
+    let s = Setup::new(&config, vec![("fs", numbered), ("leak", leaky)]).await;
+    let long = |at: &str| format!("{at}{}", "x".repeat(5000));
+    let (reader, nobody) = (principal(&["reader"]), principal(&[]));
+    let refused = [
+        (long("file:///etc/"), &reader, "resource-not-allowed"),
+        (long("file:///srv/secret/"), &reader, "no-secret-files"),
+        (long("file:///srv/docs/"), &nobody, "rbac"),
+        (long("file:///srv/masked/"), &reader, "masks"),
+        (long("file:///leak/"), &reader, "secret-exfil"),
+    ];
+    for (uri, who, rule) in &refused {
+        let (_, message) = error(&s.read_as(uri, who).await);
+        assert!(message.contains(&uri[..2048]), "{rule}: {message}");
+        assert!(
+            !message.contains(&uri[..2049]),
+            "{rule}: the reason names it whole"
+        );
+    }
+    let records = s.read_records();
+    let kept: Vec<(&str, usize)> = records
+        .iter()
+        .map(|r| (r.rule.as_deref().unwrap(), r.uri.as_ref().unwrap().len()))
+        .collect();
+    let expected: Vec<(&str, usize)> = refused.iter().map(|(_, _, rule)| (*rule, 2048)).collect();
+    assert_eq!(kept, expected);
+    for (record, (uri, ..)) in records.iter().zip(&refused) {
+        assert!(uri.starts_with(record.uri.as_deref().unwrap()));
+    }
+}
+
 #[test]
 fn resource_grants_and_uris_rules_are_checked_at_load() {
     let dir = tempfile::tempdir().unwrap();

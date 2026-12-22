@@ -59,11 +59,13 @@ fn entry(i: u64) -> Entry {
 }
 
 /// A gateway whose ledger in `dir` already holds `records` records, and its
-/// admin listener on a loopback port.
+/// admin listener on a loopback port. Record 0 says the ledger's format, as
+/// the first record of every ledger this release begins; record `i` after it
+/// is `entry(i)`.
 async fn start(dir: &Path, records: u64) -> (String, Gateway, Aborted) {
     let audit = dir.join("audit.log");
     let mut ledger = Ledger::open(&audit).unwrap();
-    for i in 0..records {
+    for i in 1..records {
         ledger.append(entry(i)).unwrap();
     }
     drop(ledger);
@@ -172,15 +174,17 @@ async fn every_filter_takes_only_its_records() {
     let dir = tempfile::tempdir().unwrap();
     let (base, _gw, _serving) = start(dir.path(), 60).await;
     // Each query, and which of the records `entry` makes it should take.
+    // Record 0, which says the ledger's format, is the gateway's own.
     type Wants = fn(u64) -> bool;
-    let cases: [(&str, Wants); 8] = [
+    let cases: [(&str, Wants); 9] = [
         ("decision=deny", |i| i % 3 == 2),
         ("server=b", |i| i % 3 == 1),
         ("tool=t3", |i| i % 5 == 3),
-        ("agent=mcpdef", |i| i % 5 == 4),
+        ("agent=mcpdef", |i| i % 5 == 4 || i == 0),
         ("rule=rule-1", |i| i % 3 == 2 && i % 2 == 1),
         ("kind=admin", |i| i % 5 == 4),
-        ("kind=call", |i| i % 5 != 4),
+        ("kind=call", |i| i % 5 != 4 && i != 0),
+        ("kind=ledger", |i| i == 0),
         ("decision=deny&server=c&tool=t0", |i| i % 15 == 5),
     ];
     for (query, wanted) in cases {
@@ -245,6 +249,13 @@ async fn one_record_by_its_seq() {
         assert_eq!((status, record["seq"].as_u64()), (200, Some(seq)));
         serde_json::from_value::<Record>(record).unwrap();
     }
+    // The first says the ledger's format.
+    let (_, _, first) = get(&format!("{base}/api/v1/audit/0")).await;
+    assert_eq!(
+        (first["kind"].as_str(), first["ledger_format"].as_u64()),
+        (Some("ledger"), Some(1)),
+        "{first}"
+    );
     let (status, _, problem) = get(&format!("{base}/api/v1/audit/40")).await;
     assert_eq!(status, 404, "{problem}");
     assert_eq!(problem["detail"], "the ledger holds no record 40");
@@ -320,10 +331,10 @@ async fn verify_finds_a_change_a_cut_and_a_replacement() {
         "the file holds 31 records, and this gateway wrote 32: records were removed from its end"
     );
 
-    // Replaced by another chain as long.
+    // Replaced by another chain as long: its format, and 31 after it.
     let other = tempfile::tempdir().unwrap();
     let mut forged = Ledger::open(other.path().join("audit.log")).unwrap();
-    for i in 0..32 {
+    for i in 0..31 {
         forged.append(entry(i + 1)).unwrap();
     }
     std::fs::copy(other.path().join("audit.log"), &audit).unwrap();
@@ -389,14 +400,14 @@ async fn export_streams_each_format() {
     let syslog = lines("syslog", "").await;
     assert!(syslog.iter().all(|l| l.starts_with('<')), "{syslog:?}");
     let ocsf = lines("ocsf", "&server=a").await;
-    assert_eq!(ocsf.len(), 9);
+    assert_eq!(ocsf.len(), 8);
     for line in &ocsf {
         let event: Value = serde_json::from_str(line).unwrap();
         assert_eq!(event["class_uid"], 6003, "{event}");
     }
     // A span for each governed call: the gateway's own records have none.
     let otlp = lines("otlp", "&server=a").await;
-    assert_eq!(otlp.len(), 7, "9 records, 2 of them the gateway's own");
+    assert_eq!(otlp.len(), 6, "8 records, 2 of them the gateway's own");
     for line in &otlp {
         let request: Value = serde_json::from_str(line).unwrap();
         let span = &request["resourceSpans"][0]["scopeSpans"][0]["spans"][0];

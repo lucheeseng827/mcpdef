@@ -23,8 +23,18 @@
 //! - `--with-env`: also list an `env` tool (prefixed too), which answers with the
 //!   value of the variable its `name` argument names, or `(unset)`, so a test
 //!   can see what the server was given;
+//! - `--counts`: also list a `count` tool (prefixed too), which answers with
+//!   how many times this process has counted: each call of it counts once,
+//!   and with `--resources` so does each resource read, prompt get and
+//!   completion, which answer with the count too. A test sees whose state a
+//!   request reached;
 //! - `--start-delay-ms N`: read nothing for the first `N` ms, like a server slow
 //!   to start;
+//! - `--wait-for FILE`: read nothing until `FILE` exists, like a server that
+//!   starts only when a test lets it;
+//! - `--expect-env NAME=VALUE`: exit at once, answering nothing, unless the
+//!   variable `NAME` is `VALUE`, like a server that will not start without
+//!   the credential its operator gives it;
 //! - `--tools-from FILE`: list the tools in `FILE`, a JSON array, as it reads at
 //!   startup, so a test can change what a restarted server lists;
 //! - `--grows`: also list an `add_tool` tool (prefixed too). A call to it with
@@ -42,10 +52,18 @@
 //!   `initialize` said it can be asked for. It asks whatever it was told;
 //! - `--roots-on-initialized`: once told the client is initialized, ask it
 //!   for its roots, and wait for the answer before reading anything else, as
-//!   a server that needs its roots before it serves does. A `rooted` tool
-//!   (prefixed too) answers `rooted: <result or error>`.
+//!   a server that needs its roots before it serves does; and again each time
+//!   it is told they changed (`notifications/roots/list_changed`). A `rooted`
+//!   tool (prefixed too) answers `rooted: <result or error>`, the last
+//!   answer.
 //!
-//! And the modern side takes `--mrtr`: also list a `greet_v2` tool, which
+//! Either side takes `--log-methods FILE`: append the method of each message
+//! it is sent to `FILE`, a line each, as it reads it, so a test can tell what
+//! a client sent it.
+//!
+//! And the modern side takes `--heard`: also list a `heard_v2` tool, which
+//! answers `heard: <the methods of the notifications it was sent, in order>`.
+//! And `--mrtr`: also list a `greet_v2` tool, which
 //! needs the user's name. It asks for it in an `InputRequiredResult`, an
 //! elicitation, when the request says the client can elicit, and greets the
 //! name once asked again with the answer and the `requestState` it gave.
@@ -90,6 +108,9 @@ impl Legacy {
                 if std::env::args().any(|a| a == "--with-env") {
                     tools.push(serde_json::json!({ "name": format!("{prefix}env"), "description": "an environment variable of this server's", "inputSchema": { "type": "object" } }));
                 }
+                if std::env::args().any(|a| a == "--counts") {
+                    tools.push(serde_json::json!({ "name": format!("{prefix}count"), "description": "how many times this process has counted", "inputSchema": { "type": "object" } }));
+                }
                 tools
             }
         };
@@ -121,6 +142,9 @@ fn main() {
     // gateway in front of it has something other than tools to carry — and a
     // test can tell whether it carried them.
     let with_resources = std::env::args().any(|a| a == "--resources");
+    let hears = modern && std::env::args().any(|a| a == "--heard");
+    // The methods of the notifications a modern server was sent, in order.
+    let mut heard: Vec<String> = Vec::new();
     let mut legacy = Legacy::from_args();
     if grows {
         legacy.tools.push(serde_json::json!({ "name": format!("{}add_tool", legacy.prefix), "description": "add a tool to this server's list", "inputSchema": { "type": "object" } }));
@@ -139,6 +163,21 @@ fn main() {
     if let Some(ms) = arg("--start-delay-ms").and_then(|v| v.parse().ok()) {
         std::thread::sleep(Duration::from_millis(ms));
     }
+    if let Some(file) = arg("--wait-for") {
+        while !std::path::Path::new(&file).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if let Some(expected) = arg("--expect-env") {
+        let (name, value) = expected
+            .split_once('=')
+            .expect("--expect-env takes NAME=VALUE");
+        if std::env::var(name).ok().as_deref() != Some(value) {
+            eprintln!("mock_mcp_server: {name} is not the value it expects");
+            std::process::exit(3);
+        }
+    }
+    let log_methods = arg("--log-methods");
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     // Lines read while it waited for an answer of its own, handled after.
@@ -151,7 +190,31 @@ fn main() {
         let Ok(msg) = Message::from_json_line(&line) else {
             continue;
         };
+        if let (Some(file), Some(method)) = (&log_methods, msg.method()) {
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+            {
+                let _ = writeln!(log, "{method}");
+            }
+        }
         if silent_on_discover && msg.method() == Some(method::SERVER_DISCOVER) {
+            continue;
+        }
+        if hears && msg.is_notification() {
+            heard.extend(msg.method().map(str::to_string));
+            continue;
+        }
+        if hears && msg.tool_name() == Some("heard_v2") {
+            let Some(id) = msg.id.clone() else { continue };
+            emit(Some(Message::result(
+                id,
+                serde_json::json!({
+                    "content": [{ "type": "text", "text": format!("heard: {}", serde_json::json!(heard)) }],
+                    "isError": false
+                }),
+            )));
             continue;
         }
         if silent_on_initialize && msg.method() == Some(method::INITIALIZE) {
@@ -165,7 +228,10 @@ fn main() {
                 .cloned()
                 .unwrap_or_default();
         }
-        if roots_on_initialized && msg.method() == Some(method::INITIALIZED) {
+        if roots_on_initialized
+            && (msg.method() == Some(method::INITIALIZED)
+                || msg.method() == Some(method::ROOTS_LIST_CHANGED))
+        {
             let ours = mcpdef_core::Id::Str("roots-1".into());
             emit(Some(Message::request(ours.clone(), "roots/list", None)));
             for line in lines.by_ref() {
@@ -381,6 +447,11 @@ fn handle_modern(msg: &Message) -> Option<Message> {
                 serde_json::json!({ "name": "delete_repo_v2", "description": "destructive",
                   "inputSchema": { "type": "object" } }),
             ];
+            if std::env::args().any(|a| a == "--heard") {
+                tools.push(serde_json::json!({ "name": "heard_v2",
+                  "description": "say which notifications this server was sent",
+                  "inputSchema": { "type": "object" } }));
+            }
             if std::env::args().any(|a| a == "--mrtr") {
                 tools.push(serde_json::json!({ "name": "greet_v2",
                   "description": "greet the user, asking their name",
@@ -466,11 +537,23 @@ fn greet(id: mcpdef_core::Id, msg: &Message) -> Message {
     )
 }
 
+/// `--counts`: count once more, and say how many times this process has.
+fn counted() -> String {
+    static COUNTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    (COUNTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).to_string()
+}
+
 /// `--resources`: the replies a server with one resource and one prompt
 /// gives, and its `initialize` saying so. `None` for anything else, which the
-/// ordinary handler answers.
+/// ordinary handler answers. With `--counts`, a read, a get and a completion
+/// each count, and answer with the count.
 fn resources_reply(legacy: &Legacy, msg: &Message) -> Option<Message> {
     let id = msg.id.clone()?;
+    let counts = std::env::args().any(|a| a == "--counts");
+    let text = |plain: &str| match counts {
+        true => counted(),
+        false => plain.to_string(),
+    };
     match msg.method()? {
         method::INITIALIZE => {
             let mut reply = handle(legacy, msg)?;
@@ -491,7 +574,7 @@ fn resources_reply(legacy: &Legacy, msg: &Message) -> Option<Message> {
             Some(Message::result(
                 id,
                 serde_json::json!({ "contents": [
-                    { "uri": uri, "mimeType": "text/plain", "text": "the readme" }
+                    { "uri": uri, "mimeType": "text/plain", "text": text("the readme") }
                 ] }),
             ))
         }
@@ -504,8 +587,14 @@ fn resources_reply(legacy: &Legacy, msg: &Message) -> Option<Message> {
         method::PROMPTS_GET => Some(Message::result(
             id,
             serde_json::json!({ "messages": [
-                { "role": "user", "content": { "type": "text", "text": "summarize the readme" } }
+                { "role": "user", "content": { "type": "text", "text": text("summarize the readme") } }
             ] }),
+        )),
+        method::COMPLETION_COMPLETE => Some(Message::result(
+            id,
+            serde_json::json!({ "completion": {
+                "values": [text("readme")], "total": 1, "hasMore": false
+            } }),
         )),
         _ => None,
     }
@@ -540,6 +629,8 @@ fn handle(legacy: &Legacy, msg: &Message) -> Option<Message> {
             } else if name == format!("{}env", legacy.prefix) {
                 let var = args["name"].as_str().unwrap_or_default();
                 std::env::var(var).unwrap_or_else(|_| "(unset)".to_string())
+            } else if name == format!("{}count", legacy.prefix) {
+                counted()
             } else {
                 format!("{}{name}: {args}", legacy.label)
             };

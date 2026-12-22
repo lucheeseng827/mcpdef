@@ -872,6 +872,27 @@ mod tests {
         ));
     }
 
+    /// RUSTSEC-2026-0592: url before 2.5.9 read a `blob:` URL's origin by reading
+    /// the origin of the URL inside it, one level at a time. An Origin of some
+    /// 50 KB, from anyone who could reach the listener and before any sign-in,
+    /// overflowed a tokio worker's 2 MiB stack and aborted the gateway.
+    #[test]
+    fn an_origin_of_blob_urls_nested_deep_is_refused_without_overflowing_the_stack() {
+        let nested = format!("{}https://console.lan", "blob:".repeat(10_000));
+        let refused = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let g = guard(&[], Some("https://console.lan"));
+                let mut headers = HeaderMap::new();
+                headers.insert("origin", HeaderValue::from_str(&nested).unwrap());
+                !same_origin(&g, &headers, "127.0.0.1:7879", "http")
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(refused);
+    }
+
     #[test]
     fn what_changes_something_sends_json_or_nothing() {
         assert!(json_or_nothing(&headers(&[])));

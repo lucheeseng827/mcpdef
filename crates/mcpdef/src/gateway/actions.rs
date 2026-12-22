@@ -33,7 +33,9 @@ impl Gateway {
 
     /// Ask the keeper of the upstream `id` to open it again now, its backoff
     /// reset: a stdio server is started afresh. The connection it holds
-    /// serves until the new one opens, and keeps serving if that fails.
+    /// serves until the new one opens, and keeps serving if that fails. A
+    /// per-caller server's instances are forgotten: each caller's next
+    /// request opens another.
     pub fn restart_upstream(&self, id: &str) -> Result<(), Refused> {
         let slot = self.place(id)?;
         if !slot.supervised {
@@ -45,6 +47,9 @@ impl Gateway {
             return Err(Refused::Not("it is opening already".into()));
         }
         slot.health.kick();
+        if let Some(instances) = &slot.instances {
+            instances.forget_all();
+        }
         Ok(())
     }
 

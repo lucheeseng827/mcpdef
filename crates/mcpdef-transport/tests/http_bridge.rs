@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{stream, Stream, StreamExt};
 use mcpdef_core::{Id, Message};
-use mcpdef_transport::{HttpClient, Transport};
+use mcpdef_transport::{Binding, HttpClient, Transport, UpstreamHandle};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -253,6 +253,322 @@ async fn streamable_http_request_response() {
     let r = recv_msg(&mut c).await;
     assert_eq!(r.id, Some(Id::Num(2)));
     assert_eq!(r.result.unwrap()["isError"], serde_json::json!(false));
+}
+
+/// What `mcpdef conform` reads of a connection, and changes: the binding it
+/// settled on, the session the server gave it, and the session each request
+/// after a change goes under, none or one the server never gave.
+#[tokio::test]
+async fn a_connection_says_its_binding_and_session_and_sends_under_the_session_it_is_given() {
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let app = {
+        let seen = Arc::clone(&seen);
+        Router::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, body: String| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let session = headers
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    seen.lock().unwrap().push(session);
+                    modern_mcp(body).await
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut c = HttpClient::streamable(format!("http://{addr}/mcp")).unwrap();
+    assert_eq!(c.binding(), None);
+    assert_eq!(c.session_id(), None);
+    c.send(init()).await.unwrap();
+    recv_msg(&mut c).await;
+    assert_eq!(c.binding(), Some(Binding::Streamable));
+    assert_eq!(c.session_id().as_deref(), Some("sess-123"));
+
+    let ping = |n| Message::request(Id::Num(n), "ping", None);
+    c.send(ping(2)).await.unwrap();
+    assert_eq!(recv_msg(&mut c).await.id, Some(Id::Num(2)));
+    c.set_session_id(None);
+    assert_eq!(c.session_id(), None);
+    c.send(ping(3)).await.unwrap();
+    assert_eq!(recv_msg(&mut c).await.id, Some(Id::Num(3)));
+    c.set_session_id(Some("never-given".into()));
+    assert_eq!(c.session_id().as_deref(), Some("never-given"));
+    c.send(ping(4)).await.unwrap();
+    assert_eq!(recv_msg(&mut c).await.id, Some(Id::Num(4)));
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            None,
+            Some("sess-123".to_string()),
+            None,
+            Some("never-given".to_string())
+        ]
+    );
+
+    // The 2024-11-05 bridge has no such header: it says so, and a session
+    // set on it changes nothing.
+    let base = spawn_app().await;
+    let mut bridge = HttpClient::legacy_sse(format!("{base}/legacy")).unwrap();
+    bridge.send(init()).await.unwrap();
+    recv_msg(&mut bridge).await;
+    assert_eq!(bridge.binding(), Some(Binding::Sse));
+    bridge.set_session_id(Some("never-given".into()));
+    assert_eq!(bridge.session_id(), None);
+}
+
+/// A bridge whose stream names what `endpoint` makes of its own address to
+/// post to, and then sends a notification, and which counts each POST it is
+/// sent to `/messages`: its URL, and the count.
+async fn naming(endpoint: impl Fn(std::net::SocketAddr) -> String) -> (String, Arc<AtomicU64>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let named = endpoint(addr);
+    let posts = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&posts);
+    let app = Router::new()
+        .route(
+            "/sse",
+            get(move || {
+                let named = named.clone();
+                async move {
+                    let first = stream::iter([
+                        Ok::<_, Infallible>(Event::default().event("endpoint").data(named)),
+                        Ok(Event::default().event("message").data(notif(1))),
+                    ]);
+                    // Kept open: what it named is refused for what it is.
+                    Sse::new(first.chain(stream::pending()))
+                }
+            }),
+        )
+        .route(
+            "/messages",
+            post(move || {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/sse"), posts)
+}
+
+/// A stream's messages go to its own origin alone. One that names another
+/// origin to post to, another port here, is refused, and nothing is posted
+/// there, the connection's credentials least of all. One that names its own
+/// origin in full is posted to.
+#[tokio::test]
+async fn a_bridge_posts_to_its_own_origin_alone() {
+    let (own, own_posts) = naming(|addr| format!("http://{addr}/messages")).await;
+    let elsewhere = own.replace("/sse", "/messages");
+    let (url, posts) = naming(move |_| elsewhere.clone()).await;
+
+    let bearer = mcpdef_transport::StaticAuth::read(mcpdef_transport::Credential::Bearer(
+        mcpdef_secrets::SecretRef::Literal("t0k3n".into()),
+    ))
+    .await
+    .unwrap();
+    let mut bridge = HttpClient::legacy_sse(url.clone())
+        .unwrap()
+        .with_auth(Arc::new(bearer));
+    let refused = bridge.send(init()).await.unwrap_err().to_string();
+    let other = own.trim_end_matches("/sse");
+    assert!(
+        refused.contains(&format!(
+            "the legacy SSE stream at {} names {other} to post to",
+            url.trim_end_matches("/sse")
+        )),
+        "{refused}"
+    );
+    assert_eq!(
+        own_posts.load(Ordering::SeqCst),
+        0,
+        "nothing went elsewhere"
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+    // Nor does anything the refused stream sends come through.
+    if let Ok(Ok(Some(message))) =
+        tokio::time::timeout(Duration::from_millis(200), bridge.recv()).await
+    {
+        panic!("a message of a refused stream came through: {message:?}");
+    }
+
+    let mut bridge = HttpClient::legacy_sse(own).unwrap();
+    bridge.send(init()).await.unwrap();
+    assert_eq!(own_posts.load(Ordering::SeqCst), 1);
+}
+
+/// A handle over a Streamable HTTP connection ends the connection's session
+/// with a `DELETE` under it, once; one over a pipe has none to end.
+#[tokio::test]
+async fn a_handle_ends_its_connections_session() {
+    let deleted: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let app = {
+        let deleted = Arc::clone(&deleted);
+        Router::new().route(
+            "/mcp",
+            post(|body: String| async move { modern_mcp(body).await }).delete(
+                move |headers: HeaderMap| {
+                    let deleted = Arc::clone(&deleted);
+                    async move {
+                        let session = headers
+                            .get("mcp-session-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        deleted.lock().unwrap().push(session);
+                        StatusCode::OK
+                    }
+                },
+            ),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut c = HttpClient::streamable(format!("http://{addr}/mcp")).unwrap();
+    assert_eq!(c.session_given(), None, "nothing known before it opens");
+    c.send(init()).await.unwrap();
+    recv_msg(&mut c).await;
+    assert_eq!(c.session_given(), Some(true));
+    let handle = UpstreamHandle::spawn("h", Box::new(c), 4);
+    assert_eq!(handle.end_session().await.unwrap(), Some(200));
+    assert_eq!(handle.end_session().await.unwrap(), None, "ended once");
+    assert_eq!(*deleted.lock().unwrap(), [Some("sess-123".to_string())]);
+
+    let (ours, _theirs) = mcpdef_transport::duplex_pair();
+    let piped = UpstreamHandle::spawn("p", Box::new(ours), 4);
+    assert_eq!(piped.end_session().await.unwrap(), None);
+}
+
+/// A session is ended with a `DELETE` under it, the revision settled and the
+/// connection's credentials, and then there is none: nothing more is sent to
+/// end it. A server that lets no client end one says so with a `405`, which
+/// is handed back.
+#[tokio::test]
+async fn a_session_is_ended_with_a_delete_under_it() {
+    // The `Mcp-Session-Id`, `MCP-Protocol-Version` and `Authorization` of
+    // each `DELETE`.
+    type Sent = (Option<String>, Option<String>, Option<String>);
+    let deleted: Arc<Mutex<Vec<Sent>>> = Arc::default();
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = {
+        let (deleted, refuse) = (Arc::clone(&deleted), Arc::clone(&refuse));
+        Router::new().route(
+            "/mcp",
+            post(|body: String| async move { modern_mcp(body).await }).delete(
+                move |headers: HeaderMap| {
+                    let (deleted, refuse) = (Arc::clone(&deleted), Arc::clone(&refuse));
+                    async move {
+                        let header = |name: &str| {
+                            headers
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string)
+                        };
+                        deleted.lock().unwrap().push((
+                            header("mcp-session-id"),
+                            header("mcp-protocol-version"),
+                            header("authorization"),
+                        ));
+                        if refuse.load(Ordering::SeqCst) {
+                            StatusCode::METHOD_NOT_ALLOWED
+                        } else {
+                            StatusCode::OK
+                        }
+                    }
+                },
+            ),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://{addr}/mcp");
+
+    let bearer = mcpdef_transport::StaticAuth::read(mcpdef_transport::Credential::Bearer(
+        mcpdef_secrets::SecretRef::Literal("t0k3n".into()),
+    ))
+    .await
+    .unwrap();
+    let mut c = HttpClient::streamable(url.clone())
+        .unwrap()
+        .with_auth(Arc::new(bearer));
+    // No session before the first send, so nothing to end.
+    assert_eq!(c.end_session().await.unwrap(), None);
+    c.send(Message::request(
+        Id::Num(1),
+        "initialize",
+        Some(serde_json::json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "t" } })),
+    ))
+    .await
+    .unwrap();
+    recv_msg(&mut c).await;
+    assert_eq!(c.end_session().await.unwrap(), Some(200));
+    assert_eq!(c.session_id(), None);
+    assert_eq!(c.end_session().await.unwrap(), None);
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        [(
+            Some("sess-123".to_string()),
+            Some("2025-11-25".to_string()),
+            Some("Bearer t0k3n".to_string())
+        )]
+    );
+
+    refuse.store(true, Ordering::SeqCst);
+    let mut c = HttpClient::streamable(url).unwrap();
+    c.send(init()).await.unwrap();
+    recv_msg(&mut c).await;
+    assert_eq!(c.end_session().await.unwrap(), Some(405));
+    assert_eq!(c.session_id(), None);
+
+    // The bridge has no session to end.
+    let base = spawn_app().await;
+    let mut bridge = HttpClient::legacy_sse(format!("{base}/legacy")).unwrap();
+    bridge.send(init()).await.unwrap();
+    recv_msg(&mut bridge).await;
+    assert_eq!(bridge.end_session().await.unwrap(), None);
+}
+
+/// Streamable HTTP alone: a first request refused with no JSON-RPC answer
+/// fails with its status, the bridge is never tried, and the endpoint is
+/// kept for the next request.
+#[tokio::test]
+async fn streamable_only_reads_a_refusal_as_the_answer_and_keeps_the_endpoint() {
+    let base = spawn_app().await;
+    // `/legacy` answers a POST with 405 and has a bridge behind a GET: the
+    // `Auto` probe would go to the bridge.
+    let mut c = HttpClient::streamable_only(format!("{base}/legacy")).unwrap();
+    let refused = c.send(init()).await.unwrap_err();
+    assert_eq!(refused.status(), Some(405), "{refused}");
+    assert_eq!(c.binding(), Some(Binding::Streamable));
+
+    // A refusal with a JSON-RPC answer is delivered, as the answer.
+    let mut c = HttpClient::streamable_only(format!("{base}/modern-refuses")).unwrap();
+    c.send(init()).await.unwrap();
+    assert_eq!(recv_msg(&mut c).await.error.unwrap()["code"], -32022);
+    assert_eq!(c.binding(), Some(Binding::Streamable));
+
+    // And a request after a refusal goes to the same endpoint.
+    let mut c = HttpClient::streamable_only(format!("{base}/modern-404")).unwrap();
+    c.send(Message::request(Id::Num(5), "server/discover", None))
+        .await
+        .unwrap();
+    assert_eq!(recv_msg(&mut c).await.error.unwrap()["code"], -32601);
+    c.send(init()).await.unwrap();
+    assert_eq!(
+        recv_msg(&mut c).await.result.unwrap()["protocolVersion"],
+        "2026-07-28"
+    );
 }
 
 #[tokio::test]

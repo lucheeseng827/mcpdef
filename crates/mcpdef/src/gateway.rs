@@ -42,6 +42,7 @@ mod bridge;
 mod caller;
 mod completion;
 mod input;
+mod instances;
 mod listen;
 mod lists;
 mod mirror;
@@ -56,6 +57,10 @@ pub use self::actions::Refused;
 pub(crate) use self::ask::{Boxed, InputClient, ServingInput};
 pub use self::ask::{DEFAULT_INPUT_TIMEOUT, INPUT_WAITING};
 pub use self::authorize::Authorization;
+use self::instances::{Ending, Instances};
+pub use self::instances::{
+    InstanceCount, InstanceLimits, Isolation, DEFAULT_IDLE, DEFAULT_MAX_INSTANCES,
+};
 
 /// What a config's unset `[gateway] upstream_timeout_ms` means: a call, an
 /// upstream's opening or a re-list that takes longer is failed as an audited
@@ -125,6 +130,54 @@ struct Upstream {
     params: Option<ParamHeaders>,
     /// What it said it offers when this connection opened.
     offers: Offers,
+    /// What it was told at `initialize` that its client may be asked for:
+    /// `[gateway] input_capabilities` as it stood when this connection
+    /// opened. `None` for a 2026-07-28 server, which has no `initialize`.
+    told: Option<Arc<serde_json::Value>>,
+    /// For a per-caller server's instance, what ends its session on the
+    /// server as it is dropped: held for that alone. `None` for the
+    /// connection the gateway keeps.
+    _ends: Option<Ending>,
+}
+
+/// What [`Gateway::narrow_keys_to`] took from the client keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeysTaken {
+    /// The names of the keys no longer issued.
+    pub revoked: Vec<String>,
+    /// Each key still issued that lost a role: its name, and the roles.
+    pub narrowed: Vec<(String, Vec<String>)>,
+}
+
+impl KeysTaken {
+    /// Whether it took nothing.
+    pub fn is_empty(&self) -> bool {
+        self.revoked.is_empty() && self.narrowed.is_empty()
+    }
+
+    /// How a reload says what it took: each line ends `when` it was taken,
+    /// as `from now on`, then what.
+    pub fn said(&self, when: &str) -> Vec<String> {
+        let mut said = Vec::new();
+        if !self.revoked.is_empty() {
+            said.push(format!(
+                "the client keys it no longer issues are refused {when}: {}",
+                self.revoked.join(", ")
+            ));
+        }
+        if !self.narrowed.is_empty() {
+            let narrowed: Vec<String> = self
+                .narrowed
+                .iter()
+                .map(|(name, roles)| format!("{name} ({})", roles.join(", ")))
+                .collect();
+            said.push(format!(
+                "the roles it takes from the client keys it keeps are taken {when}: {}",
+                narrowed.join(", ")
+            ));
+        }
+        said
+    }
 }
 
 /// The gateway: a policy, an audit ledger, and the set of upstreams, in config
@@ -215,6 +268,10 @@ struct Slot {
     /// connection opened (tool poisoning). In enforce mode they are hidden and
     /// denied, the description-side analog of `drifted`.
     poisoned: Arc<HashSet<String>>,
+    /// For a per-caller server (`isolation = "per-caller"`), each caller's
+    /// instance: what its requests go to, `conn` still listing its tools.
+    /// `None` for a shared one.
+    instances: Option<Arc<Instances>>,
 }
 
 /// The pin store and where it is saved.
@@ -460,6 +517,7 @@ impl Slot {
             conn: None,
             drifted: Arc::default(),
             poisoned: Arc::default(),
+            instances: None,
         }
     }
 
@@ -495,6 +553,7 @@ impl Slot {
             auth_failures: self.health.auth_failures(),
             tool_collisions: Vec::new(),
             offers: conn.map(|up| up.offers),
+            instances: self.instance_count(),
         }
     }
 
@@ -763,17 +822,54 @@ impl Gateway {
     }
 
     /// Take `keys` from now on, in place of the keys taken before: a reload's.
-    /// A listen stream whose caller came with a key no longer issued ends,
-    /// with its completion result.
+    /// A listen stream whose caller came with a key no longer issued, or
+    /// issued without a role it held, ends, with its completion result.
     pub fn set_keys(&self, keys: Vec<IssuedKey>) {
         let keys = Arc::new(keys);
-        // Under the lock streams are let in by. Each stream whose key goes is
-        // ended before the keys are published, while its key is still issued,
-        // so that it is told of nothing that changed after the key went; and
-        // no stream comes in with that key meanwhile.
+        // Under the lock streams are let in by. Each stream whose key goes, or
+        // loses a role, is ended before the keys are published, while its key
+        // still holds what it came with, so that it is told of nothing that
+        // changed after; and no stream comes in with that key meanwhile.
         let listeners = lock(&self.inner.listeners);
-        self.end_revoked(&listeners, &keys);
+        let before = Arc::clone(&self.inner.governance.load().keys);
+        self.end_revoked(&listeners, &before, &keys);
         self.govern(|g| g.keys = Arc::clone(&keys));
+    }
+
+    /// Take from the client keys at once what `next` takes from them, before
+    /// a reload applies anything else: each key `next` does not issue, and
+    /// each role it no longer gives a key it does. A key it takes away opens
+    /// nothing while the rest is applied, nor after, whatever becomes of the
+    /// rest, and a key keeps only the roles both give it meanwhile, under
+    /// whichever roles' grants are in force. A listen stream opened with a key
+    /// that goes, or loses a role, ends, as [`set_keys`](Self::set_keys) ends
+    /// it. The keys `next` adds, and the roles it adds, wait for `set_keys`.
+    pub fn narrow_keys_to(&self, next: &[IssuedKey]) -> KeysTaken {
+        let before = Arc::clone(&self.inner.governance.load().keys);
+        let mut taken = KeysTaken::default();
+        let mut kept = Vec::new();
+        for key in before.iter() {
+            let Some(issued) = next.iter().find(|issued| issued.digest == key.digest) else {
+                taken.revoked.push(key.name.clone());
+                continue;
+            };
+            let (held, lost): (Vec<String>, Vec<String>) = key
+                .roles
+                .iter()
+                .cloned()
+                .partition(|role| issued.roles.contains(role));
+            if !lost.is_empty() {
+                taken.narrowed.push((key.name.clone(), lost));
+            }
+            kept.push(IssuedKey {
+                roles: held,
+                ..key.clone()
+            });
+        }
+        if !taken.is_empty() {
+            self.set_keys(kept);
+        }
+        taken
     }
 
     /// Open at most `max` listen streams at once, every caller's together
@@ -1026,6 +1122,7 @@ impl Gateway {
             tools,
             changed,
             offers,
+            told,
         } = listed;
         if options.tls_verify_disabled {
             // Whoever answered, its certificate was not checked: every
@@ -1063,6 +1160,8 @@ impl Gateway {
                 mirroring: Arc::new(mirroring),
                 params,
                 offers,
+                told,
+                _ends: None,
             }),
             drifted: Arc::new(verdicts.held),
             poisoned: Arc::new(poisoned),
@@ -1494,16 +1593,19 @@ impl Gateway {
             method::PING => Ok(Some(Message::result(id, serde_json::json!({})))),
             method::SERVER_DISCOVER => Ok(Some(handle_discover(g, id))),
             method::RESOURCES_LIST => Ok(Some(
-                self.handle_list(g, id, &msg, era, Listing::Resources).await,
+                self.handle_list(g, id, &msg, who, era, Listing::Resources)
+                    .await,
             )),
             method::RESOURCES_TEMPLATES_LIST => Ok(Some(
-                self.handle_list(g, id, &msg, era, Listing::Templates).await,
+                self.handle_list(g, id, &msg, who, era, Listing::Templates)
+                    .await,
             )),
             method::RESOURCES_READ => {
                 Ok(Some(self.handle_resource_read(g, id, msg, who, era).await))
             }
             method::PROMPTS_LIST => Ok(Some(
-                self.handle_list(g, id, &msg, era, Listing::Prompts).await,
+                self.handle_list(g, id, &msg, who, era, Listing::Prompts)
+                    .await,
             )),
             method::PROMPTS_GET => Ok(Some(self.handle_prompt_get(g, id, msg, who, era).await)),
             method::COMPLETION_COMPLETE => Ok(Some(self.handle_completion(g, id, msg, who).await)),
@@ -1620,11 +1722,12 @@ fn handle_discover(g: &Governance, id: Id) -> Message {
 /// list saying it is told of on a `subscriptions/listen` stream
 /// (`listChanged`), and resources that a listen's `resourceSubscriptions` is
 /// honoured for a URI whose server tells of it changing (`subscribe`), while
-/// some server whose allowlist shows resources does. A listen honours a URI
-/// only on such a server, so with none, it would honour none.
+/// some server whose allowlist shows resources does, and is shared. A listen
+/// honours a URI only on such a server, so with none, it would honour none.
 fn listened(g: &Governance, mut capabilities: serde_json::Value) -> serde_json::Value {
     let subscribe = g.upstreams.iter().any(|slot| {
         g.policy.resources(&slot.id).is_some()
+            && slot.instances.is_none()
             && slot.conn.as_deref().is_some_and(subscriptions::tells)
     });
     for kind in ["tools", "prompts", "resources"] {
@@ -2060,8 +2163,14 @@ impl Gateway {
         // and `requestState` go with the rest of the params, unless MCPdef
         // made the state: then the call it continues answers it ([`bridge`]).
         let offered = wire::input_capabilities(&msg);
-        let outcome = match &slot.conn {
-            Some(up) => {
+        // For a per-caller server, the caller's own instance, opened now if
+        // it has none, and named in each record of the call from here.
+        let serving = self.serving(slot, who).await;
+        let served = who.served_by(serving.as_ref().ok().and_then(|s| s.instance.clone()));
+        let who = &*served;
+        let outcome = match &serving {
+            Ok(serving) => {
+                let up = &*serving.up;
                 let timeout = g.upstream_timeout;
                 let waiter = || bridge::Waiter {
                     id: &id,
@@ -2176,8 +2285,9 @@ impl Gateway {
                     }
                 }
             }
-            // It never opened, so there is nothing to send the call to.
-            None => Err(slot.down(None)),
+            // It never opened, or no instance could be opened for the
+            // caller, so there is nothing to send the call to.
+            Err(dec) => Err(dec.clone()),
         };
         let mut resp = match outcome {
             Ok(resp) => resp,
@@ -2510,6 +2620,9 @@ impl Gateway {
         }
         if attrs.peer.is_none() {
             attrs.peer = who.peer.clone();
+        }
+        if attrs.instance.is_none() {
+            attrs.instance = who.instance.clone();
         }
         if let (None, Some((trace, parent))) = (&attrs.trace_id, &who.trace) {
             attrs.trace_id = Some(trace.clone());
@@ -2904,6 +3017,12 @@ pub struct UpstreamOptions {
     pub tls_verify_disabled: bool,
     /// It is sent credentials (`[server.auth]`), so how they fare is shown.
     pub credentials: bool,
+    /// Whether its callers share it, or each has an instance of its own
+    /// (`isolation`).
+    pub isolation: Isolation,
+    /// For a per-caller server, how many instances it keeps, and for how
+    /// long (`max_instances`, `idle_ms`).
+    pub instances: InstanceLimits,
 }
 
 impl Default for UpstreamOptions {
@@ -2914,6 +3033,8 @@ impl Default for UpstreamOptions {
             trip_after: None,
             tls_verify_disabled: false,
             credentials: false,
+            isolation: Isolation::Shared,
+            instances: InstanceLimits::default(),
         }
     }
 }
@@ -3071,6 +3192,9 @@ struct Listed {
     changed: bool,
     /// What it said it offers.
     offers: Offers,
+    /// What it was told at `initialize` that its client may be asked for:
+    /// `None` when it had no `initialize`, being a 2026-07-28 server.
+    told: Option<Arc<serde_json::Value>>,
 }
 
 impl Opened {
@@ -3358,6 +3482,7 @@ async fn open_upstream(
             tools,
             changed,
             offers,
+            told: Some(Arc::clone(&introduction.capabilities)),
         });
     }
 
@@ -3412,6 +3537,7 @@ async fn open_upstream(
         tools,
         changed,
         offers,
+        told: None,
     })
 }
 

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tool names. `tools/list` gives each name once: a name two servers offer is
-//! listed from the first of them in config order, a call to it goes there, and
-//! the gateway says so at startup, in `validate` and on the admin servers
-//! view, and under `strict` does not start. With `[gateway] tool_namespace =
-//! "prefix"` each tool is listed, and called, as `<prefix>__<name>`, while the
+//! Tool names. By default, `[gateway] tool_namespace = "prefix"`, each tool is
+//! listed, and called, as `<prefix>__<name>`, a single server's too, while the
 //! pins, the allowlist, roles, rules, rate limits and the audit know it as its
-//! server does.
+//! server does. With `tool_namespace = "off"`, `tools/list` gives each name as
+//! its server does, once: a name two servers offer is listed from the first of
+//! them in config order, a call to it goes there, and the gateway says so at
+//! startup, in `validate` and on the admin servers view, and under `strict`
+//! does not start. Hook and filter mode list nothing, so what a gateway would
+//! list is no finding of theirs (tests/hook.rs and tests/filter.rs judge the
+//! client's own names under each setting).
 
+use mcpdef::config::{Checked, ToolNamespace};
 use mcpdef::connect::build_gateway;
 use mcpdef::listener::{serve_http_on, HttpConfig};
 use mcpdef::reload::{self, Reloader, Snapshot, Trigger};
@@ -28,6 +32,10 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mcpdef");
 const MOCK: &str = env!("CARGO_BIN_EXE_mock_mcp_server");
+
+/// `[gateway]` lines that list each tool as its server names it: only so can
+/// two servers' tools meet on a name.
+const OFF: &str = "tool_namespace = \"off\"\n\n";
 
 /// Every call an upstream got: (upstream, the tool name it was sent).
 type Calls = Arc<Mutex<Vec<(String, String)>>>;
@@ -305,9 +313,93 @@ impl Setup {
     }
 }
 
+/// A config that says nothing lists each tool with its server's prefix, its
+/// id, a single server's too, and a call names it so; the server is sent the
+/// name it knows, and the ledger records that. A name without the prefix is
+/// no tool's. `off` lists each as its server names it, and the prefixed name
+/// is then no tool's.
+#[tokio::test]
+async fn by_default_a_tool_is_listed_and_called_with_its_servers_prefix() {
+    let config = server("github", "");
+    let upstreams: &[(&str, &[&str])] = &[("github", &["search", "create_issue"])];
+    let s = Setup::new(&config, upstreams).await;
+    assert_eq!(s.cfg.gateway.tool_namespace, ToolNamespace::Prefix);
+    assert_eq!(
+        s.list().await,
+        listed(&[
+            ("github__search", "github"),
+            ("github__create_issue", "github")
+        ])
+    );
+    assert_eq!(text(&s.call("github__search").await), "github:search");
+    assert_eq!(s.calls(), [("github".to_string(), "search".to_string())]);
+    let bare = s.call("search").await;
+    assert!(is_error(&bare));
+    assert!(
+        text(&bare).contains("no governed server exposes tool 'search'"),
+        "{}",
+        text(&bare)
+    );
+    let outcomes = s.outcomes();
+    assert_eq!(outcomes[0], outcome("github", "allow", None, "search"));
+    assert_eq!(
+        (outcomes[1].1.as_str(), outcomes[1].2.as_deref()),
+        ("deny", Some("unknown-tool"))
+    );
+    assert_eq!(outcomes.len(), 2);
+
+    // Said, it is the same; `off` lists and calls the names as served.
+    let said = Setup::new(
+        &format!("tool_namespace = \"prefix\"\n\n{config}"),
+        upstreams,
+    )
+    .await;
+    assert_eq!(said.list().await, s.list().await);
+    let off = Setup::new(&(OFF.to_string() + &config), upstreams).await;
+    assert_eq!(
+        off.list().await,
+        listed(&[("search", "github"), ("create_issue", "github")])
+    );
+    assert_eq!(text(&off.call("search").await), "github:search");
+    let prefixed = off.call("github__search").await;
+    assert!(
+        text(&prefixed).contains("no governed server exposes tool 'github__search'"),
+        "{}",
+        text(&prefixed)
+    );
+}
+
+/// A server's id that no tool name may start with is its prefix with each
+/// character a tool name may not hold as `_`: listed, and called, so.
+#[tokio::test]
+async fn an_id_no_tool_name_may_start_with_is_its_prefix_with_underscores() {
+    let config = server("my server/v1.2", "") + &server("ok-id_3", "");
+    let s = Setup::new(
+        &config,
+        &[("my server/v1.2", &["echo"]), ("ok-id_3", &["echo"])],
+    )
+    .await;
+    assert_eq!(
+        s.list().await,
+        listed(&[
+            ("my_server_v1.2__echo", "my server/v1.2"),
+            ("ok-id_3__echo", "ok-id_3")
+        ])
+    );
+    assert_eq!(
+        text(&s.call("my_server_v1.2__echo").await),
+        "my server/v1.2:echo"
+    );
+    assert_eq!(
+        s.outcomes(),
+        [outcome("my server/v1.2", "allow", None, "echo")]
+    );
+}
+
+/// Without prefixes, a name two servers offer is listed once.
 #[tokio::test]
 async fn a_name_more_than_one_server_offers_is_listed_once_from_the_first_and_called_there() {
-    let config = ["a", "b", "c", "d"].map(|id| server(id, "")).concat();
+    let config = OFF.to_string() + &["a", "b", "c", "d"].map(|id| server(id, "")).concat();
     let s = Setup::new(
         &config,
         &[
@@ -355,12 +447,12 @@ async fn a_name_more_than_one_server_offers_is_listed_once_from_the_first_and_ca
     );
 }
 
-/// The name belongs to the first server that offers it, not to the first that
-/// lists it: before, `tools/list` showed `b`'s `echo` while a call to it went
-/// to `a`, whose allowlist refused it.
+/// Without prefixes, the name belongs to the first server that offers it, not
+/// to the first that lists it: before, `tools/list` showed `b`'s `echo` while
+/// a call to it went to `a`, whose allowlist refused it.
 #[tokio::test]
 async fn a_name_the_first_server_hides_is_listed_and_called_from_the_one_that_offers_it() {
-    let config = server("a", "tools = [\"a_only\"]") + &server("b", "");
+    let config = OFF.to_string() + &server("a", "tools = [\"a_only\"]") + &server("b", "");
     let s = Setup::new(&config, &[("a", &["echo", "a_only"]), ("b", &["echo"])]).await;
 
     assert_eq!(s.list().await, listed(&[("a_only", "a"), ("echo", "b")]));
@@ -370,11 +462,12 @@ async fn a_name_the_first_server_hides_is_listed_and_called_from_the_one_that_of
     assert!(s.gw.tool_warnings().is_empty());
 }
 
-/// A tool that drifts from its pin keeps its name: it is hidden and refused,
-/// and the name is not handed to the next server that offers it.
+/// Without prefixes, a tool that drifts from its pin keeps its name: it is
+/// hidden and refused, and the name is not handed to the next server that
+/// offers it.
 #[tokio::test]
 async fn a_tool_that_drifts_is_refused_and_its_name_not_handed_on() {
-    let config = server("a", "") + &server("b", "");
+    let config = OFF.to_string() + &server("a", "") + &server("b", "");
     let mut pins = PinStore::default();
     pins.record(
         "a",
@@ -568,6 +661,7 @@ async fn pins_hold_when_prefixes_are_switched_on() {
     pins.record("files", "lookup", tool_hash(&tool("lookup")));
     let servers = server("github", "prefix = \"gh\"") + &server("files", "");
     let on = format!("tool_namespace = \"prefix\"\n\n{servers}");
+    let off = OFF.to_string() + &servers;
 
     // On from the start.
     let mut s = Setup::pinned(&on, upstreams, Some(pins.clone())).await;
@@ -586,7 +680,7 @@ async fn pins_hold_when_prefixes_are_switched_on() {
     );
 
     // Off at the start, then on by a reload, and off again.
-    let mut s = Setup::pinned(&servers, upstreams, Some(pins)).await;
+    let mut s = Setup::pinned(&off, upstreams, Some(pins)).await;
     assert_eq!(
         s.list().await,
         listed(&[("search", "github"), ("lookup", "files")])
@@ -600,7 +694,7 @@ async fn pins_hold_when_prefixes_are_switched_on() {
     assert_eq!(text(&s.call("files__lookup").await), "files:lookup");
     let bare = s.call("lookup").await;
     assert!(text(&bare).contains("no governed server exposes tool 'lookup'"));
-    s.reload(&servers, upstreams).await;
+    s.reload(&off, upstreams).await;
     assert_eq!(s.gw.drift_count(), 0);
     assert_eq!(text(&s.call("lookup").await), "files:lookup");
     s.gw.persist_pins().unwrap();
@@ -770,29 +864,27 @@ async fn with_prefixes_a_listed_name_longer_than_fifty_is_warned_about() {
 #[test]
 fn validate_refuses_a_prefix_no_tool_name_may_start_with() {
     let parse = |text: String| Config::parse(&format!("[gateway]\n{text}")).unwrap();
-    let cfg = parse(
-        "tool_namespace = \"prefix\"\n\n".to_string()
-            + &server("my server", "")
-            + &server("b", "prefix = \"\"")
-            + &server("c", "prefix = \"c/d\""),
-    );
     let rule = "is not one a tool name may start with: use letters, digits, '_', '-' and '.'";
+    let given =
+        server("my server", "") + &server("b", "prefix = \"\"") + &server("c", "prefix = \"c/d\"");
+    let refused = [
+        format!("server 'b': tool prefix '' {rule}"),
+        format!("server 'c': tool prefix 'c/d' {rule}"),
+    ];
+    // By default, and said: a `prefix` given is checked, and an id no tool
+    // name may start with is made one.
+    assert_eq!(parse(given.clone()).validate(), refused);
     assert_eq!(
-        cfg.validate(),
-        [
-            format!("server 'my server': tool prefix 'my server', its id, {rule}, or set `prefix`"),
-            format!("server 'b': tool prefix '' {rule}"),
-            format!("server 'c': tool prefix 'c/d' {rule}"),
-        ]
+        parse(format!("tool_namespace = \"prefix\"\n\n{given}")).validate(),
+        refused
     );
-    // An id no tool name may start with is fine with a prefix of its own, or
-    // with no prefixes at all.
-    let own = parse(
-        "tool_namespace = \"prefix\"\n\n".to_string() + &server("my server", "prefix = \"mine\""),
-    );
-    assert_eq!(own.validate(), Vec::<String>::new());
     assert_eq!(
-        parse(server("my server", "")).validate(),
+        parse(server("my server", "")).tool_prefixes(),
+        Some([("my server".to_string(), "my_server".to_string())].into())
+    );
+    // With no prefixes, none is used, and none is checked.
+    assert_eq!(
+        parse(OFF.to_string() + &given).validate(),
         Vec::<String>::new()
     );
 }
@@ -811,18 +903,23 @@ fn validate_warns_about_names_two_allowlists_give_and_prefixes_that_do_nothing()
         "tools = [\"echo\", \"a_*\", \"get_*\", \"gone\"]\ndeny = [\"gone\"]",
     ) + &server("b", "tools = [\"echo\", \"a_one\", \"get_*\", \"gone\"]");
     assert_eq!(
-        warnings(named.clone()),
+        warnings(OFF.to_string() + &named),
         [collision("echo", &["a", "b"]).to_string()]
     );
-    // With prefixes they are two names.
+    // With prefixes, the default, they are two names.
+    assert_eq!(warnings(named.clone()), Vec::<String>::new());
     assert_eq!(
         warnings(format!("tool_namespace = \"prefix\"\n\n{named}")),
         Vec::<String>::new()
     );
     // A prefix that nothing uses, and one two servers share.
     assert_eq!(
-        warnings(server("a", "prefix = \"x\"")),
+        warnings(OFF.to_string() + &server("a", "prefix = \"x\"")),
         ["[[server]] 'a' sets `prefix`, which only `[gateway] tool_namespace = \"prefix\"` uses"]
+    );
+    assert_eq!(
+        warnings(server("a", "prefix = \"x\"")),
+        Vec::<String>::new()
     );
     assert_eq!(
         warnings(
@@ -836,13 +933,100 @@ fn validate_warns_about_names_two_allowlists_give_and_prefixes_that_do_nothing()
         ]
     );
     // Under strict, each is an error.
-    let cfg = Config::parse(&format!("[gateway]\n{named}")).unwrap();
+    let cfg = Config::parse(&format!("[gateway]\n{OFF}{named}")).unwrap();
     let checked = cfg.check(true);
     assert_eq!(
         checked.errors,
         [format!("strict: {}", collision("echo", &["a", "b"]))]
     );
     assert!(checked.warnings.is_empty());
+}
+
+/// Hook and filter mode list no tools, so nothing about what `tools/list`
+/// would show is a finding of theirs, strictly or not: not a name two
+/// servers give, one listed too long, a prefix two servers share or one
+/// nothing uses. Every other finding is, as for the gateway.
+#[test]
+fn what_tools_list_would_show_is_no_finding_where_nothing_is_listed() {
+    let long = "b".repeat(48);
+    let literal = "[server.env]\nGITHUB_TOKEN = \"hunter2\"\n";
+    for text in [
+        OFF.to_string() + &server("a", "tools = [\"echo\"]") + &server("b", "tools = [\"echo\"]"),
+        server("s", &format!("prefix = \"p\"\ntools = [{long:?}]")),
+        server("a", "prefix = \"p\"") + &server("b", "prefix = \"p\""),
+        OFF.to_string() + &server("a", "prefix = \"x\""),
+    ] {
+        let cfg = Config::parse(&format!("[gateway]\n{text}")).unwrap();
+        let listing = cfg.warnings();
+        assert_eq!(listing.len(), 1, "{text}: {listing:?}");
+        assert_eq!(cfg.unlisted_warnings(), Vec::<String>::new(), "{text}");
+        assert_eq!(cfg.check(true).errors, [format!("strict: {}", listing[0])]);
+        assert_eq!(cfg.check_unlisted(true), Checked::default(), "{text}");
+
+        // A finding of another kind is one there too.
+        let secret = Config::parse(&format!("[gateway]\n{text}{literal}")).unwrap();
+        let other: Vec<String> = secret
+            .warnings()
+            .into_iter()
+            .filter(|w| *w != listing[0])
+            .collect();
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert_eq!(secret.unlisted_warnings(), other);
+        assert_eq!(
+            secret.check_unlisted(true).errors,
+            [format!("strict: {}", other[0])]
+        );
+    }
+}
+
+/// `mcpdef tools list` and `mcpdef call` on a config that says nothing, on
+/// one that says `prefix`, and on one that says `off`: the name each lists a
+/// tool by is the name a call takes, and the other is no tool's.
+#[test]
+fn the_cli_lists_and_calls_each_tool_by_the_name_its_setting_gives() {
+    for (namespace, name, other) in [
+        ("", "mock__echo", "echo"),
+        ("tool_namespace = \"prefix\"\n", "mock__echo", "echo"),
+        ("tool_namespace = \"off\"\n", "echo", "mock__echo"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcpdef.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[gateway]\naudit = {:?}\n{namespace}\n[[server]]\nid = \"mock\"\n\
+                 transport = \"stdio\"\ncommand = [{MOCK:?}]\ntools = [\"echo\"]\n",
+                dir.path().join("audit.log")
+            ),
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new(BIN)
+                .args(args)
+                .arg("--config")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success(), stdout, stderr)
+        };
+        let (ok, listed, stderr) = run(&["tools", "list"]);
+        assert!(ok, "{namespace}: {stderr}");
+        assert!(
+            listed.contains(&format!("\nmock         {name}\n")),
+            "{namespace}: {listed}"
+        );
+        let (ok, answer, stderr) = run(&["call", name]);
+        assert!(ok, "{namespace}: {stderr}");
+        assert!(answer.starts_with("echo: "), "{namespace}: {answer}");
+        let (ok, _, stderr) = run(&["call", other]);
+        assert!(!ok, "{namespace}");
+        assert!(
+            stderr.contains(&format!("no governed server exposes tool '{other}'")),
+            "{namespace}: {stderr}"
+        );
+    }
 }
 
 /// A running gateway, the one `mcpdef call` starts, reports what it finds the
@@ -860,7 +1044,7 @@ fn a_collision_found_at_startup_is_a_warning_and_under_strict_refuses_the_start(
             )
         };
         let text = format!(
-            "[gateway]\naudit = {:?}\nstrict = {strict}\n\n{}{}",
+            "[gateway]\naudit = {:?}\nstrict = {strict}\n{OFF}{}{}",
             dir.path().join("audit.log"),
             upstream("a"),
             upstream("b")
@@ -918,6 +1102,7 @@ fn mcpdef_validate_warns_about_a_collision_and_strict_refuses_it() {
     std::fs::write(
         &cfg,
         "[gateway]\n".to_string()
+            + OFF
             + &server("a", "tools = [\"echo\"]")
             + &server("b", "tools = [\"echo\"]"),
     )
@@ -975,7 +1160,7 @@ async fn admin_servers(s: &Setup) -> Value {
 
 #[tokio::test]
 async fn the_admin_servers_view_names_each_collision_on_every_server_in_it() {
-    let config = ["a", "b", "c"].map(|id| server(id, "")).concat();
+    let config = OFF.to_string() + &["a", "b", "c"].map(|id| server(id, "")).concat();
     let s = Setup::new(
         &config,
         &[

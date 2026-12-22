@@ -116,7 +116,12 @@ impl Setup {
     async fn pinned(config: &str, upstreams: Vec<(&str, Connect)>, pins: Option<PinStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcpdef.toml");
-        std::fs::write(&path, format!("[gateway]\n{config}")).unwrap();
+        // As their servers name them, unless the test says otherwise.
+        let names = match config.contains("tool_namespace") {
+            true => "",
+            false => "tool_namespace = \"off\"\n",
+        };
+        std::fs::write(&path, format!("[gateway]\n{names}{config}")).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.validate(), Vec::<String>::new());
         let ledger = Ledger::open(dir.path().join("audit.log")).unwrap();
@@ -419,7 +424,7 @@ async fn the_count_follows_a_re_list() {
         .handle(Message::request(
             Id::Num(8),
             method::TOOLS_CALL,
-            Some(json!({ "name": "add_tool", "arguments": { "name": "fresh" } })),
+            Some(json!({ "name": "mock__add_tool", "arguments": { "name": "fresh" } })),
         ))
         .await
         .unwrap()
@@ -442,7 +447,7 @@ async fn the_count_follows_a_re_list() {
             "mock",
             4,
             4,
-            before[0].bytes + size_of(&answer, "fresh")
+            before[0].bytes + size_of(&answer, "mock__fresh")
         )]
     );
     assert_eq!(counted(&gw.tool_costs()), carried(&answer));
@@ -673,7 +678,8 @@ fn the_cli_shows_a_profiles_cut() {
         "\n[profile.safe]\ntools = [\"echo\"]",
         &[("mock", &[], "")],
     );
-    // What the mock lists, each as the gateway sends it.
+    // What the mock lists, each as the gateway sends it: by the name it
+    // lists it by, the default's.
     let entry = |name: &str, description: &str| {
         json!({
             "name": name,
@@ -684,8 +690,8 @@ fn the_cli_shows_a_profiles_cut() {
         .to_string()
         .len()
     };
-    let echo = entry("echo", "echo arguments back");
-    let delete_repo = entry("delete_repo", "destructive");
+    let echo = entry("mock__echo", "echo arguments back");
+    let delete_repo = entry("mock__delete_repo", "destructive");
 
     let whole = mcpdef(&["tools", "list", "--cost"], &config);
     let cut = mcpdef(&["tools", "list", "--cost", "--profile", "safe"], &config);
@@ -722,7 +728,11 @@ fn the_cli_shows_a_profiles_cut() {
     let listed = mcpdef(&["tools", "list", "--profile", "safe"], &config);
     assert_eq!(
         listed.lines().take(3).collect::<Vec<_>>(),
-        ["SERVER       TOOL", "mock         echo", "1 tool(s) listed"],
+        [
+            "SERVER       TOOL",
+            "mock         mock__echo",
+            "1 tool(s) listed"
+        ],
         "{listed}"
     );
 }

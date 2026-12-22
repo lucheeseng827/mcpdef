@@ -6,7 +6,7 @@
 //! the caller may still read it.
 
 use mcpdef::gateway::{
-    key_digest, Caller, Heard, IssuedKey, Listening, RESOURCE_SUBSCRIPTIONS_MAX,
+    key_digest, Caller, Heard, Isolation, IssuedKey, Listening, RESOURCE_SUBSCRIPTIONS_MAX,
 };
 use mcpdef::listener::{serve_http_on, HttpConfig};
 use mcpdef::{
@@ -39,6 +39,8 @@ const QUIET: Duration = Duration::from_millis(300);
 struct Upstream {
     /// It speaks 2026-07-28: opened with `server/discover`.
     modern: bool,
+    /// It is set `isolation = "per-caller"`.
+    per_caller: bool,
     /// Each listen it was sent, in order.
     listens: Arc<Mutex<Vec<Asked>>>,
     /// What befell its listens, in order: each `listen <id> <uris>` asked,
@@ -350,6 +352,10 @@ impl Upstream {
             }),
             options: UpstreamOptions {
                 spec,
+                isolation: match self.per_caller {
+                    true => Isolation::PerCaller,
+                    false => Isolation::Shared,
+                },
                 ..UpstreamOptions::default()
             },
         }
@@ -660,6 +666,28 @@ resource_grants = ["a:file:///srv/docs/**", "b:file:///quiet/**"]
         "{refusals:?}"
     );
     assert_eq!(refusals[0].3, "file:///srv/secret/b");
+}
+
+/// A per-caller server's resources are its callers' instances', and a
+/// stream holds no subscription on one: a resource only such a server serves
+/// is left out, as one a server that cannot tell of it changing serves is,
+/// and is no refusal. The connection the gateway keeps to it is asked to
+/// subscribe nothing, and with no other server, resource subscriptions are
+/// not offered.
+#[tokio::test]
+async fn a_per_caller_servers_resources_are_not_subscribed() {
+    let up = Upstream {
+        per_caller: true,
+        ..Upstream::default()
+    };
+    let s = Setup::one(&up).await;
+    let resources = &discovered(&s.gw).await["resources"];
+    assert!(resources.get("subscribe").is_none(), "{resources}");
+    let mut stream = s.listen(7, &["file:///srv/docs/a"]).await;
+    assert_eq!(honoured(&stream), json!({}), "none is honoured");
+    assert_eq!(s.refusals(), []);
+    quiet(&mut stream).await;
+    assert_eq!(up.asked(), Vec::<String>::new());
 }
 
 /// The ledger keeps at most 2048 bytes of a resource a listen was refused,

@@ -317,7 +317,14 @@ impl Setup {
     /// [`Setup::new`], made as `options` says.
     async fn with(upstreams: &[(&str, &Upstream)], options: Options) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = format!("[gateway]\n{}\n", options.gateway);
+        // As their servers name them, unless the test says otherwise: what
+        // is tested here is how tools are listed again, not how they are
+        // named.
+        let names = match options.gateway.contains("tool_namespace") {
+            true => "",
+            false => "tool_namespace = \"off\"\n",
+        };
+        let mut config = format!("[gateway]\n{names}{}\n", options.gateway);
         for (id, _) in upstreams {
             config.push_str(&server(id));
             for (_, extra) in options.servers.iter().filter(|(s, _)| s == id) {
@@ -874,7 +881,11 @@ async fn an_opening_whose_later_page_fails_does_not_open() {
     a.refuse_pages.store(true, SeqCst);
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(dir.path().join("audit.log")).unwrap();
-    let cfg = Config::parse(&format!("[gateway]\n{}", server("a"))).unwrap();
+    let cfg = Config::parse(&format!(
+        "[gateway]\ntool_namespace = \"off\"\n{}",
+        server("a")
+    ))
+    .unwrap();
     let mut gw = Gateway::new(cfg.to_policy(), ledger, "agent:test");
     let error = gw
         .add_upstream("a", Box::new(a.connect()))
@@ -1013,7 +1024,12 @@ async fn an_upstream_a_reload_adds_is_heard() {
     let a = Upstream::listing(&["echo"]);
     let s = Setup::new(&[("a", &a)]).await;
     let b = Upstream::listing(&["other"]);
-    let cfg = Config::parse(&format!("[gateway]\n{}{}", server("a"), server("b"))).unwrap();
+    let cfg = Config::parse(&format!(
+        "[gateway]\ntool_namespace = \"off\"\n{}{}",
+        server("a"),
+        server("b")
+    ))
+    .unwrap();
     let report =
         s.gw.reconfigure(Reconfig {
             policy: cfg.to_policy(),
@@ -1049,7 +1065,11 @@ async fn an_upstream_a_reload_adds_is_heard() {
 async fn an_upstream_added_by_hand_is_heard() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(dir.path().join("audit.log")).unwrap();
-    let cfg = Config::parse(&format!("[gateway]\n{}", server("a"))).unwrap();
+    let cfg = Config::parse(&format!(
+        "[gateway]\ntool_namespace = \"off\"\n{}",
+        server("a")
+    ))
+    .unwrap();
     let mut gw = Gateway::new(cfg.to_policy(), ledger, "agent:test");
     let a = Upstream::listing(&["echo"]);
     gw.add_upstream("a", Box::new(a.connect())).await.unwrap();
@@ -1111,7 +1131,11 @@ async fn streamable_upstream() -> (String, Upstream) {
 async fn remote(url: String) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(dir.path().join("audit.log")).unwrap();
-    let cfg = Config::parse(&format!("[gateway]\n{}", server("remote"))).unwrap();
+    let cfg = Config::parse(&format!(
+        "[gateway]\ntool_namespace = \"off\"\n{}",
+        server("remote")
+    ))
+    .unwrap();
     let mut gw = Gateway::new(cfg.to_policy(), ledger, "agent:test");
     let client = HttpClient::streamable(url).unwrap();
     gw.add_upstream("remote", Box::new(client)).await.unwrap();
@@ -1174,7 +1198,11 @@ async fn a_connection_replaced_by_a_reload_is_no_longer_heard() {
         eventually(|| a.held.load(SeqCst) == 1).await,
         "the call never reached the upstream"
     );
-    let cfg = Config::parse(&format!("[gateway]\n{}", server("a"))).unwrap();
+    let cfg = Config::parse(&format!(
+        "[gateway]\ntool_namespace = \"off\"\n{}",
+        server("a")
+    ))
+    .unwrap();
     let report =
         s.gw.reconfigure(Reconfig {
             policy: cfg.to_policy(),
@@ -1243,7 +1271,11 @@ async fn a_stdio_client_is_told_once_it_is_initialized() {
     assert_eq!(listed_names(&list), ["echo", "early", "fresh"]);
 
     // A reload that hides a tool changes the list as much.
-    let cfg = Config::parse(&format!("[gateway]\n{}tools = [\"echo\"]\n", server("a"))).unwrap();
+    let cfg = Config::parse(&format!(
+        "[gateway]\ntool_namespace = \"off\"\n{}tools = [\"echo\"]\n",
+        server("a")
+    ))
+    .unwrap();
     s.gw.reconfigure(Reconfig {
         policy: cfg.to_policy(),
         rbac: cfg.rbac(),
@@ -1445,6 +1477,7 @@ fn end_to_end_over_stdio() {
             r#"
 [gateway]
 audit = {audit:?}
+tool_namespace = "off"
 
 [[server]]
 id = "a"

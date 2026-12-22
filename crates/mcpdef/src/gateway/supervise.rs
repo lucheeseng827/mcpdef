@@ -3,7 +3,8 @@
 //! and a task per upstream that starts it again whenever it goes down.
 
 use super::{
-    lock, open_within, Budget, Gateway, Inner, Introduction, Listed, Opened, Slot, UpstreamOptions,
+    lock, open_within, Budget, Gateway, Inner, InstanceCount, Introduction, Listed, Opened, Slot,
+    UpstreamOptions,
 };
 use crate::redact::redact_urls;
 use anyhow::Result;
@@ -149,6 +150,10 @@ pub struct UpstreamStatus {
     /// What it said it offers when its connection opened. None until one
     /// has.
     pub offers: Option<Offers>,
+    /// For a per-caller server, how many instances it keeps, and its limits.
+    /// None for a shared one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instances: Option<InstanceCount>,
 }
 
 /// What an upstream said it offers when its connection opened: the
@@ -544,7 +549,8 @@ impl Gateway {
             for ((s, health), tenure) in servers.iter().zip(&healths).zip(&tenures) {
                 let (health, tenure) = (Arc::clone(health), Arc::clone(tenure));
                 let credentials = s.options.credentials;
-                let slot = Slot::new(s.id.clone(), health, tenure, true, credentials);
+                let mut slot = Slot::new(s.id.clone(), health, tenure, true, credentials);
+                slot.serve_callers_as(&s.connect, s.options);
                 g.upstreams.push(slot);
             }
         });
@@ -878,6 +884,7 @@ impl Keeper {
             Ok((transport, listed)) => {
                 let opened = gw.admit(&self.id, transport, listed, self.options).await;
                 let watch = gw.install(&self.id, &self.tenure, opened)?;
+                gw.settle_callers(&self.id, &self.tenure, &self.connect, self.options);
                 // What the opening pinned is on disk before the upstream is
                 // said to be up: one that serves is one whose pins are kept.
                 if let Err(e) = gw.write_pins() {
@@ -1033,6 +1040,7 @@ mod tests {
                 tools: Vec::new(),
                 changed: false,
                 offers: Offers::default(),
+                told: None,
             };
             gw.admit("a", Box::new(ours), listed, UpstreamOptions::default())
         };

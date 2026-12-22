@@ -129,8 +129,14 @@ impl Gateway {
             return denied(id, &dec);
         }
 
-        let outcome = match &slot.conn {
-            Some(up) => {
+        // For a per-caller server, the caller's own instance, opened now if
+        // it has none, and named in each record from here.
+        let serving = self.serving(slot, who).await;
+        let served = who.served_by(serving.as_ref().ok().and_then(|s| s.instance.clone()));
+        let who = &*served;
+        let outcome = match &serving {
+            Ok(serving) => {
+                let up = &*serving.up;
                 let mut req = Message::request(id.clone(), method::COMPLETION_COMPLETE, msg.params);
                 up.stamp(&mut req, &self.inner.client_info);
                 let timeout = g.upstream_timeout;
@@ -140,7 +146,7 @@ impl Gateway {
                     .inspect(|_| slot.answered(up))
                     .map_err(|error| slot.failure(&error, method::COMPLETION_COMPLETE, timeout))
             }
-            None => Err(slot.down(None)),
+            Err(dec) => Err(dec.clone()),
         };
         match outcome {
             Ok(mut resp) => {

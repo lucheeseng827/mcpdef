@@ -69,10 +69,12 @@ async fn audit_identity_is_per_request_and_does_not_leak() {
     drop(gw); // flush the ledger
 
     let content = std::fs::read_to_string(&audit_path).unwrap();
+    // After the record that says the ledger's format.
     let recs: Vec<Record> = content
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
+        .skip(1)
         .collect();
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].agent, "sub:alice", "first call is alice's");

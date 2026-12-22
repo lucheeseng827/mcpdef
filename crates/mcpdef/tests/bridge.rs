@@ -58,8 +58,10 @@ struct Remote {
     _serving: Aborted,
 }
 
-/// Its config. `echo` is the one tool it lists, and a policy of its own denies
-/// `echo` when `msg` is `"forbidden"`: a rule only the remote end holds.
+/// Its config. `echo` is the one tool it fronts, listed as `mock__echo`, and a
+/// policy of its own denies `echo` when `msg` is `"forbidden"`: a rule only
+/// the remote end holds. A bridge lists the remote end's names as it lists
+/// them.
 fn remote_config(dir: &Path, gateway_extra: &str) -> String {
     format!(
         "[gateway]\naudit = {audit:?}\nstate_dir = {state:?}\n\n\
@@ -232,9 +234,9 @@ async fn a_stdio_client_lists_and_calls_tools_through_a_bridge_on_the_test_pki()
     let remote = Remote::start(dir.path(), &pki, "", None).await;
 
     let mut client = Client::open(bridge(&remote.url, dir.path(), &ca, &[])).await;
-    assert_eq!(client.tool_names().await, vec!["echo".to_string()]);
+    assert_eq!(client.tool_names().await, vec!["mock__echo".to_string()]);
 
-    let result = client.call("echo", json!({ "msg": "hello" })).await;
+    let result = client.call("mock__echo", json!({ "msg": "hello" })).await;
     assert_eq!(result["isError"], json!(false), "{result}");
     assert!(text(&result).contains("hello"), "{result}");
 }
@@ -250,10 +252,12 @@ async fn governance_stays_with_the_remote_end() {
     let remote = Remote::start(dir.path(), &pki, "", None).await;
 
     let mut client = Client::open(bridge(&remote.url, dir.path(), &ca, &[])).await;
-    let allowed = client.call("echo", json!({ "msg": "fine" })).await;
+    let allowed = client.call("mock__echo", json!({ "msg": "fine" })).await;
     assert_eq!(allowed["isError"], json!(false), "{allowed}");
 
-    let denied = client.call("echo", json!({ "msg": "forbidden" })).await;
+    let denied = client
+        .call("mock__echo", json!({ "msg": "forbidden" }))
+        .await;
     assert_eq!(denied["isError"], json!(true), "{denied}");
     assert!(
         text(&denied).contains("no-forbidden-echo"),
@@ -325,9 +329,9 @@ async fn a_client_certificate_gets_through_a_remote_that_requires_one() {
         key.display().to_string(),
     ];
     let mut client = Client::open(bridge(&remote.url, dir.path(), &ca, &with)).await;
-    assert_eq!(client.tool_names().await, vec!["echo".to_string()]);
+    assert_eq!(client.tool_names().await, vec!["mock__echo".to_string()]);
     let result = client
-        .call("echo", json!({ "msg": "with a certificate" }))
+        .call("mock__echo", json!({ "msg": "with a certificate" }))
         .await;
     assert_eq!(result["isError"], json!(false), "{result}");
 
@@ -365,7 +369,9 @@ async fn a_token_file_is_sent_as_the_bearer() {
     std::fs::write(&token_file, token()).unwrap();
     let with = ["--token-file".to_string(), token_file.display().to_string()];
     let mut client = Client::open(bridge(&remote.url, dir.path(), &ca, &with)).await;
-    let result = client.call("echo", json!({ "msg": "with a token" })).await;
+    let result = client
+        .call("mock__echo", json!({ "msg": "with a token" }))
+        .await;
     assert_eq!(result["isError"], json!(false), "{result}");
 
     let other = tempfile::tempdir().unwrap();

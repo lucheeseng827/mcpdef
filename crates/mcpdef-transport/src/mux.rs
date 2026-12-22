@@ -376,6 +376,9 @@ struct Shared {
     trip_after: Option<u32>,
     /// Room for the cancellations on their way to a direct peer at once.
     cancels: Arc<Semaphore>,
+    /// Room for the notifications on their way to the upstream at once
+    /// ([`UpstreamHandle::notify`]).
+    notices: Arc<Semaphore>,
     /// What keeps a stream of the upstream's own open, once
     /// [`UpstreamHandle::hear`] starts it: it stops with the last handle.
     hearing: Mutex<Option<AbortHandle>>,
@@ -416,6 +419,16 @@ const CANCELS_AT_ONCE: usize = 16;
 
 /// How long a cancellation may take on its way before it is given up.
 const CANCEL_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many notifications may be on their way to one upstream at once. Past
+/// that, one is not sent: an upstream that many behind is not keeping up, and
+/// what [`UpstreamHandle::notify`] sends says only that something changed,
+/// which the next one it is sent says again.
+const NOTICES_AT_ONCE: usize = 16;
+
+/// How long a notification to a direct peer may take on its way before it is
+/// given up.
+const NOTICE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Why an upstream is down, once it is, and a way to wait for that.
 #[derive(Default)]
@@ -510,6 +523,12 @@ enum Command {
     /// Send `answer` to the upstream's request `id`, if it still waits for
     /// one ([`UpstreamHandle::ask_with`]).
     Answer { id: Id, answer: Message },
+    /// Send `notice`, a notification, holding `place` among those on their
+    /// way until it is sent ([`UpstreamHandle::notify`]).
+    Notify {
+        notice: Box<Message>,
+        place: OwnedSemaphorePermit,
+    },
 }
 
 impl UpstreamHandle {
@@ -613,6 +632,7 @@ impl UpstreamHandle {
                 failures: AtomicU64::new(0),
                 trip_after: options.trip_after,
                 cancels: Arc::new(Semaphore::new(CANCELS_AT_ONCE)),
+                notices: Arc::new(Semaphore::new(NOTICES_AT_ONCE)),
                 hearing: Mutex::new(None),
                 listens: Mutex::new(Vec::new()),
                 asks,
@@ -956,6 +976,33 @@ impl UpstreamHandle {
         }
     }
 
+    /// Send the upstream `notice`, a notification that something changed,
+    /// such as `notifications/roots/list_changed`, without waiting for it to
+    /// go. Over a pipe it goes in turn with the calls; to a direct peer, as a
+    /// request of its own, given up after [`NOTICE_WITHIN`]. With
+    /// [`NOTICES_AT_ONCE`] already on their way, it is not sent.
+    pub fn notify(&self, notice: Message) {
+        let shared = &*self.shared;
+        let Ok(place) = Arc::clone(&shared.notices).try_acquire_owned() else {
+            return;
+        };
+        match &shared.route {
+            Route::Direct(peer) => {
+                let peer = Arc::clone(peer);
+                tokio::spawn(async move {
+                    let _place = place;
+                    let _ = tokio::time::timeout(NOTICE_WITHIN, peer.exchange(&notice)).await;
+                });
+            }
+            Route::Actor(commands) => {
+                let _ = commands.send(Command::Notify {
+                    notice: Box::new(notice),
+                    place,
+                });
+            }
+        }
+    }
+
     /// Hold `request`, a `subscriptions/listen` stamped for the upstream's
     /// revision, open until the [`Listen`] is dropped, the upstream ends it,
     /// or the connection goes down.
@@ -1017,6 +1064,18 @@ impl UpstreamHandle {
             .notifications
             .get_or_init(|| broadcast::channel(NOTIFICATION_BUFFER).0)
             .subscribe()
+    }
+
+    /// End the session the upstream gave this connection, as a client that
+    /// no longer needs it does: over Streamable HTTP, a `DELETE` under it
+    /// ([`Exchange::end_session`]). The status the upstream answered with, or
+    /// `None`, with nothing sent, when it gave none, as over a pipe. Calls
+    /// still in flight are not waited for.
+    pub async fn end_session(&self) -> Result<Option<u16>, TransportError> {
+        match &self.shared.route {
+            Route::Direct(peer) => peer.end_session().await,
+            Route::Actor(_) => Ok(None),
+        }
     }
 
     /// Why the upstream is down, once it is.
@@ -1760,6 +1819,12 @@ impl Actor {
                         if self.asking.remove(&id).is_some() {
                             let _ = self.transport.send(answer).await;
                         }
+                    }
+                    Some(Command::Notify { notice, place }) => {
+                        // Nothing answers it, and a send that fails fails
+                        // no call.
+                        let _ = self.transport.send(*notice).await;
+                        drop(place);
                     }
                     // Every handle is gone, so nobody is waiting.
                     None => break None,

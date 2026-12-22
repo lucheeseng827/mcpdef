@@ -323,10 +323,29 @@ pub(crate) async fn connect(
     Ok((took, url))
 }
 
+/// What a client's first call through the gateway leaves it with.
+pub(crate) struct Called {
+    /// The session the gateway gave, if it gave one.
+    pub(crate) session: Option<String>,
+    /// The name `tools/list` gave the server's tool, which the call named.
+    pub(crate) tool: String,
+}
+
+/// The name `tools/list` gives [`TOOL`] of [`SERVER`], among `tools`: with
+/// its server's prefix, as a gateway on the config `mcpdef up` writes lists
+/// it, or as its server names it, as a gateway before 0.7.0 does.
+pub(crate) fn listed_as(tools: &[Value]) -> Option<String> {
+    let prefixed = format!("{SERVER}__{TOOL}");
+    tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .find(|name| *name == prefixed || *name == TOOL)
+        .map(str::to_string)
+}
+
 /// What a client does once it is pointed at the gateway: `initialize`, then
-/// `tools/list`, then a call to the tool it found. The session the gateway
-/// gave, if it gave one.
-pub(crate) async fn first_tool_call(client: &reqwest::Client, url: &str) -> Result<Option<String>> {
+/// `tools/list`, then a call to the tool it found, by the name it found.
+pub(crate) async fn first_tool_call(client: &reqwest::Client, url: &str) -> Result<Called> {
     let (init, session) = post(
         client,
         url,
@@ -360,20 +379,18 @@ pub(crate) async fn first_tool_call(client: &reqwest::Client, url: &str) -> Resu
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
     )
     .await?;
-    let tools = listed
+    let tool = listed
         .as_ref()
         .and_then(|r| r.pointer("/result/tools"))
-        .and_then(Value::as_array);
-    ensure!(
-        tools.is_some_and(|t| t.iter().any(|t| t["name"] == TOOL)),
-        "tools/list does not list {TOOL}: {listed:?}"
-    );
+        .and_then(Value::as_array)
+        .and_then(|tools| listed_as(tools))
+        .with_context(|| format!("tools/list does not list {TOOL}: {listed:?}"))?;
     let (called, _) = post(
         client,
         url,
         session,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-            "name": TOOL, "arguments": { "text": "mcpdef-bench" },
+            "name": tool, "arguments": { "text": "mcpdef-bench" },
         } }),
     )
     .await?;
@@ -381,9 +398,12 @@ pub(crate) async fn first_tool_call(client: &reqwest::Client, url: &str) -> Resu
     ensure!(
         result.and_then(|r| r.get("isError")) == Some(&Value::Bool(false))
             && result.and_then(|r| r.pointer("/content/0/text")) == Some(&json!("ok")),
-        "the call to {TOOL} was not answered as the server answers it: {called:?}"
+        "the call to {tool} was not answered as the server answers it: {called:?}"
     );
-    Ok(given)
+    Ok(Called {
+        session: given,
+        tool,
+    })
 }
 
 /// POST one JSON-RPC message as a Streamable HTTP client does: in `session`,
@@ -776,6 +796,20 @@ fn fmt_range(values: &[u64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mocks_tool_is_found_by_either_name_a_gateway_lists_it_by() {
+        let named = |names: &[&str]| -> Vec<Value> {
+            names.iter().map(|name| json!({ "name": name })).collect()
+        };
+        assert_eq!(
+            listed_as(&named(&["other", "demo__echo"])).as_deref(),
+            Some("demo__echo")
+        );
+        assert_eq!(listed_as(&named(&["echo"])).as_deref(), Some("echo"));
+        assert_eq!(listed_as(&named(&["other__echo", "demo_echo"])), None);
+        assert_eq!(listed_as(&[]), None);
+    }
 
     fn report(runs: &[(u64, u64)]) -> Report {
         Report {

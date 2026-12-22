@@ -243,9 +243,10 @@ async fn a_viewer_may_not_reload_and_the_refusal_is_recorded() {
         reloads[0].actor.as_deref(),
         Some(format!("cert:{OPS}").as_str())
     );
-    // The ledger still verifies, its new kinds of record and all.
+    // The ledger still verifies, its new kinds of record and all: the two,
+    // after the one that says its format.
     let verified = mcpdef_audit::verify(dir.path().join("audit.log")).unwrap();
-    assert_eq!((verified.records, verified.broken_at), (2, None));
+    assert_eq!((verified.records, verified.broken_at), (3, None));
 }
 
 /// The same config, a server added: the CAs and files are as they were.

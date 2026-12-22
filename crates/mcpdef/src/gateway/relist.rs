@@ -278,6 +278,10 @@ impl Upstream {
             mirroring: Arc::new(mirroring),
             params: self.params.clone(),
             offers: self.offers,
+            told: self.told.clone(),
+            // The connection the gateway keeps: an instance is never listed
+            // again, and has no other to end its session for it.
+            _ends: None,
         }
     }
 }

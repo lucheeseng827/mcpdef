@@ -23,7 +23,8 @@ fn entry(server: &str, tool: &str, decision: Decision) -> Entry {
     }
 }
 
-/// Write a 3-record ledger and return its path inside `dir`.
+/// Write a ledger of 3 records, after the one that says its format, and
+/// return its path inside `dir`.
 fn seed_ledger(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("audit.log");
     let mut led = Ledger::open(&path).unwrap();
@@ -59,7 +60,7 @@ fn audit_verify_reports_ok_on_an_intact_chain() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("chain OK"), "got: {stdout}");
-    assert!(stdout.contains("3 record(s)"), "got: {stdout}");
+    assert!(stdout.contains("4 record(s)"), "got: {stdout}");
 }
 
 /// A 0.2.1 ledger whose seq 6 denied a tool name carrying U+001F: the chain is
@@ -88,10 +89,11 @@ fn audit_verify_fails_on_a_tampered_chain() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_ledger(dir.path());
 
-    // Rewrite record 1's tool so its stored hash no longer matches.
+    // Rewrite record 2's tool so its stored hash no longer matches.
     let content = std::fs::read_to_string(&path).unwrap();
     let mut lines: Vec<String> = content.lines().map(String::from).collect();
-    lines[1] = lines[1].replace("delete_repo", "exfiltrate_secrets");
+    assert!(lines[2].contains("delete_repo"));
+    lines[2] = lines[2].replace("delete_repo", "exfiltrate_secrets");
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();
 
     let out = Command::new(BIN)
@@ -118,7 +120,7 @@ fn audit_verify_against_seal_catches_tail_truncation() {
 
     // Drop the last record: the remaining chain is internally valid…
     let content = std::fs::read_to_string(&path).unwrap();
-    let kept: Vec<&str> = content.lines().take(2).collect();
+    let kept: Vec<&str> = content.lines().take(3).collect();
     std::fs::write(&path, kept.join("\n") + "\n").unwrap();
 
     // …so a plain verify passes…
@@ -133,7 +135,7 @@ fn audit_verify_against_seal_catches_tail_truncation() {
     let sealed = Command::new(BIN)
         .args(["audit", "verify", "--path"])
         .arg(&path)
-        .args(["--head", &sealed_head, "--count", "3"])
+        .args(["--head", &sealed_head, "--count", "4"])
         .output()
         .unwrap();
     assert!(
@@ -147,7 +149,7 @@ fn audit_tail_renders_each_format() {
     let dir = tempfile::tempdir().unwrap();
     let path = seed_ledger(dir.path());
 
-    // OCSF: the last record (a deny is record 1; last is the allow on files).
+    // OCSF: the last record (a deny is record 2; last is the allow on files).
     let ocsf = Command::new(BIN)
         .args(["audit", "tail", "-n", "1", "--format", "ocsf", "--path"])
         .arg(&path)
@@ -158,7 +160,8 @@ fn audit_tail_renders_each_format() {
     let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(v["class_uid"], 6003);
 
-    // CEF for all 3 records: 3 lines, each a CEF header.
+    // CEF for all 4 records, the one that says the ledger's format first: 4
+    // lines, each a CEF header.
     let cef = Command::new(BIN)
         .args(["audit", "tail", "-n", "10", "--format", "cef", "--path"])
         .arg(&path)
@@ -166,7 +169,7 @@ fn audit_tail_renders_each_format() {
         .unwrap();
     let cef_out = String::from_utf8_lossy(&cef.stdout);
     let lines: Vec<&str> = cef_out.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     assert!(lines.iter().all(|l| l.starts_with("CEF:0|mcpdef|mcpdef|")));
     assert!(cef_out.contains("act=deny"));
 
@@ -565,7 +568,13 @@ fn call_invokes_a_tool_through_the_gateway() {
     let cfg = mock_cfg(dir.path());
 
     let out = Command::new(BIN)
-        .args(["call", "echo", "--args", r#"{"msg":"hi"}"#, "--config"])
+        .args([
+            "call",
+            "mock__echo",
+            "--args",
+            r#"{"msg":"hi"}"#,
+            "--config",
+        ])
         .arg(&cfg)
         .output()
         .unwrap();
@@ -586,7 +595,7 @@ fn call_json_emits_the_raw_result() {
     let cfg = mock_cfg(dir.path());
 
     let out = Command::new(BIN)
-        .args(["call", "echo", "--json", "--config"])
+        .args(["call", "mock__echo", "--json", "--config"])
         .arg(&cfg)
         .output()
         .unwrap();
@@ -603,7 +612,7 @@ fn call_denied_tool_exits_nonzero() {
 
     // `delete_repo` exists on the mock but is not in the allowlist → denied.
     let out = Command::new(BIN)
-        .args(["call", "delete_repo", "--config"])
+        .args(["call", "mock__delete_repo", "--config"])
         .arg(&cfg)
         .output()
         .unwrap();
@@ -621,7 +630,7 @@ fn call_rejects_non_object_args() {
     let cfg = mock_cfg(dir.path());
 
     let out = Command::new(BIN)
-        .args(["call", "echo", "--args", "[1,2,3]", "--config"])
+        .args(["call", "mock__echo", "--args", "[1,2,3]", "--config"])
         .arg(&cfg)
         .output()
         .unwrap();
@@ -900,10 +909,11 @@ fn strict_passes_a_config_that_keeps_its_secrets_elsewhere() {
     }
 }
 
-/// `mcpdef call` through the gateway `cfg` describes, to `echo`.
-fn call_echo(cfg: &Path) -> std::process::Output {
+/// `mcpdef call` through the gateway `cfg` describes, to `server`'s `echo`,
+/// by the name the gateway lists it by.
+fn call_echo(cfg: &Path, server: &str) -> std::process::Output {
     Command::new(BIN)
-        .args(["call", "echo", "--config"])
+        .args(["call", &format!("{server}__echo"), "--config"])
         .arg(cfg)
         .output()
         .unwrap()
@@ -935,7 +945,7 @@ fn under_audit_fsync_a_call_is_recorded_in_a_ledger_that_verifies() {
         ),
     )
     .unwrap();
-    let out = call_echo(&cfg);
+    let out = call_echo(&cfg, "mock");
     assert!(
         out.status.success(),
         "{}",
@@ -975,7 +985,7 @@ fn under_strict_the_gateway_starts_whole_or_not_at_all() {
         "transport = \"stdio\"\ncommand = [{mock:?}]\n[server.env]\nGITHUB_TOKEN = \"hunter2\""
     );
     write(false, &literal);
-    let out = call_echo(&cfg);
+    let out = call_echo(&cfg, "s");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(
@@ -986,7 +996,7 @@ fn under_strict_the_gateway_starts_whole_or_not_at_all() {
         "{stderr}"
     );
     write(true, &literal);
-    let out = call_echo(&cfg);
+    let out = call_echo(&cfg, "s");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
@@ -997,12 +1007,12 @@ fn under_strict_the_gateway_starts_whole_or_not_at_all() {
 
     let missing = "transport = \"stdio\"\ncommand = [\"/nonexistent/mcp-server\"]";
     write(false, missing);
-    let out = call_echo(&cfg);
+    let out = call_echo(&cfg, "s");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("upstream 's' is down"), "{stderr}");
     write(true, missing);
-    let out = call_echo(&cfg);
+    let out = call_echo(&cfg, "s");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(

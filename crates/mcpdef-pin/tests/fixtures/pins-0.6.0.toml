@@ -1,0 +1,10 @@
+[github]
+get_me = "e8a7aee754aa40204d65dccc1f5b1e4b3bd54ee935f78e564c583946c094eae7"
+
+[github.list_issues]
+hash = "fac1080bd924dfc5438dd4c0b2a3f58e6198fc041c4b69a3c816a9f54b118cc8"
+definition = '{"name":"list_issues","description":"List the issues of a repository.","inputSchema":{"properties":{"repo":{"type":"string"},"state":{"type":"string"}},"required":["repo"],"type":"object"},"outputSchema":null,"annotations":null}'
+
+[web.fetch]
+hash = "f4119d2f60f5b6d96bec2757b9290f8daf298894849d89f79fd765ca0eaa9843"
+definition = '{"name":"fetch","description":"Fetch a URL.","inputSchema":{"properties":{"url":{"type":"string"}},"type":"object"},"outputSchema":null,"annotations":{"readOnlyHint":true}}'

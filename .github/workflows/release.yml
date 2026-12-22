@@ -299,6 +299,8 @@ jobs:
           publish_one mcpdef-transport
           # mcpdef-sandbox depends on mcpdef-core + mcpdef-transport, so it follows them.
           publish_one mcpdef-sandbox
+          # mcpdef-conform depends on mcpdef-core, mcpdef-transport and mcpdef-pin.
+          publish_one mcpdef-conform
           # The console's built files, which mcpdef embeds by default: no dependency.
           publish_one mcpdef-console
           publish_one mcpdef
@@ -407,7 +409,12 @@ jobs:
           registry: docker.io
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      # cosign 3 attaches the signature to the image's digest. cosign 2 pushed it
+      # as a tag of its own (sha256-<digest>.sig), which filled the tag list on
+      # Docker Hub. installer v4.1.0 is the first that can check a cosign 3 download.
+      - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+        with:
+          cosign-release: "v3.1.6"
       - name: Stage prebuilt static binaries into the build context
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -442,7 +449,13 @@ jobs:
         shell: bash
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          # The tag list is for versions: a signature must not be in it.
+          if docker buildx imagetools inspect "${IMAGE}:${DIGEST/:/-}.sig" > /dev/null 2>&1; then
+            echo "::error::the signature was pushed as a tag"; exit 1
+          fi
       - name: SLSA provenance for the image
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:

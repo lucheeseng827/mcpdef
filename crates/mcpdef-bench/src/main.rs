@@ -88,7 +88,8 @@ struct RunArgs {
     #[arg(long)]
     long: bool,
     /// Scenarios to run, comma-separated [default: every one this build can
-    /// run; with --long, allowed,allowed-bearer]
+    /// run but allowed-bearer-per-caller, which runs only when named; with
+    /// --long, allowed,allowed-bearer]
     #[arg(long, value_enum, value_delimiter = ',')]
     scenarios: Option<Vec<Scenario>>,
     /// The component wasm-instantiate makes instances of.
@@ -201,6 +202,9 @@ enum Scenario {
     Allowed,
     AllowedBearer,
     AllowedBearerFsync,
+    /// The bearer call to a per-caller server, and new callers' first calls.
+    /// Only when asked for: a gateway before 0.7.0 has no per-caller servers.
+    AllowedBearerPerCaller,
     Denied,
     SlowNeighbour,
     IdleRss,
@@ -357,6 +361,12 @@ async fn run(a: RunArgs) -> Result<()> {
         scenarios.allowed_bearer = measured.allowed_bearer;
         scenarios.allowed_bearer_fsync = measured.allowed_bearer_fsync;
         scenarios.denied = measured.denied;
+    }
+    if want(Scenario::AllowedBearerPerCaller) {
+        eprintln!("mcpdef-bench: allowed-bearer-per-caller");
+        let measured = scenarios::per_caller(&ctx).await?;
+        scenarios.allowed_bearer_per_caller = measured.allowed;
+        scenarios.per_caller_first_call = Some(measured.first_call);
     }
     if want(Scenario::SlowNeighbour) {
         for transport in [Transport::Http, Transport::Stdio] {

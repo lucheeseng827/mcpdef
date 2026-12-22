@@ -28,6 +28,10 @@
 //! the client goes away, the server is answered `-32603`. One the server
 //! cancels, or gives up on, is given up on: the client is told so with
 //! `notifications/cancelled`, and nothing goes back.
+//!
+//! While a client that can answer for its roots is served, and
+//! `input_capabilities` names `roots`, each 2025-11-25 server is told when
+//! they change ([`Gateway::roots_changed`]).
 
 use super::caller::{Caller, Who};
 use super::input::{self, INPUT_REQUIRED};
@@ -36,7 +40,7 @@ use super::{
 };
 use mcpdef_audit::Attrs;
 use mcpdef_core::wire::{self, error_code};
-use mcpdef_core::{Decision, Id, Message};
+use mcpdef_core::{method, Decision, Id, Message};
 use mcpdef_transport::Asks;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -66,6 +70,13 @@ pub(super) const UNANSWERED: i64 = -32603;
 /// is bridged for is put to that client instead ([`super::bridge`]).
 const NO_CLIENT: &str = "it came for no call whose 2026-07-28 client can be asked, and no \
                          2025-11-25 client is served on stdio";
+
+/// Why a request an instance of a per-caller server sends its client is
+/// refused when no call of its caller's can carry it: a client served on
+/// stdio, the one it would go to otherwise, is not its caller.
+const NOT_ITS_CALLER: &str = "it came for no call whose 2026-07-28 client can be asked, and it \
+                              came from a caller's own instance, whose requests no other \
+                              client is asked";
 
 /// The surface a finding in a server's request is noted under.
 const SURFACE: &str = "input-request";
@@ -125,6 +136,35 @@ impl Gateway {
         }
     }
 
+    /// Tell each server told at `initialize` that its client's roots change
+    /// (`roots.listChanged`) that they may have changed
+    /// (`notifications/roots/list_changed`), so that it asks for them again:
+    /// when the client served says they did, and when one that can answer
+    /// for them is first served, since each server that asked before then
+    /// was refused. Only while they can be asked for: the client served
+    /// declared, at `initialize`, that it can answer for them, and
+    /// `[gateway] input_capabilities` names `roots`. A server open before a
+    /// reload named them was told nothing of them, and is told nothing now.
+    /// A 2026-07-28 server has no `initialize`: it asks for them in the call
+    /// that needs them, and is told nothing either.
+    pub(crate) fn roots_changed(&self) {
+        let rooted = read(&self.inner.input)
+            .as_ref()
+            .is_some_and(|client| client.capabilities().get("roots").is_some());
+        let g = self.inner.governance.load();
+        if !rooted || g.input_capabilities.get("roots").is_none() {
+            return;
+        }
+        let changing = Some(&Value::Bool(true));
+        for up in g.upstreams.iter().filter_map(|slot| slot.conn.as_ref()) {
+            let told = up.told.as_deref();
+            if told.and_then(|told| told.pointer("/roots/listChanged")) == changing {
+                up.handle
+                    .notify(Message::notification(method::ROOTS_LIST_CHANGED, None));
+            }
+        }
+    }
+
     /// What a 2025-11-25 server may ask MCPdef's client for (`capabilities`,
     /// as it is told them at `initialize`: `[gateway] input_capabilities`),
     /// and how long a request relayed to the client waits for its answer
@@ -148,6 +188,53 @@ impl Gateway {
         Arc::new(move |request: Message| -> Boxed<Message> {
             Box::pin(relay(me.clone(), Arc::clone(&server), request))
         })
+    }
+
+    /// What answers the requests that `who`'s own instance of the per-caller
+    /// server `server` sends its client, when no call of the caller's can
+    /// carry them to it: judged as the server's are, recorded under the
+    /// caller and the instance, and refused. They are never relayed to a
+    /// client served on stdio, which is not the caller.
+    pub(super) fn asks_of_instance(&self, server: &str, who: &Who<'_>) -> Asks {
+        let me = Arc::downgrade(&self.inner);
+        let server: Arc<str> = Arc::from(server);
+        let (agent, instance) = (who.agent.clone(), who.instance.clone());
+        Arc::new(move |request: Message| -> Boxed<Message> {
+            let (me, server) = (me.clone(), Arc::clone(&server));
+            let (agent, instance) = (agent.clone(), instance.clone());
+            Box::pin(async move {
+                let Some(gw) = Gateway::upgrade(&me) else {
+                    let asked = request.method().unwrap_or_default();
+                    return Message::error(
+                        id_of(&request),
+                        UNANSWERED,
+                        format!(
+                            "MCPdef could not relay `{asked}` to its client: MCPdef is stopping"
+                        ),
+                    );
+                };
+                let named = Who::named(agent);
+                let who = named.served_by(instance);
+                gw.refuse_for_instance(&server, &who, request).await
+            })
+        })
+    }
+
+    /// Judge `request`, which `who`'s own instance of `server` sent its
+    /// client, and refuse it, recorded.
+    async fn refuse_for_instance(&self, server: &str, who: &Who<'_>, request: Message) -> Message {
+        let started = Instant::now();
+        let governance = self.inner.governance.load_full();
+        let g = &*governance;
+        if let Err(refused) = self.input_asked(g, who, server, &request, started).await {
+            return *refused;
+        }
+        let refusal = Refusal {
+            code: error_code::METHOD_NOT_FOUND,
+            why: NOT_ITS_CALLER.into(),
+            server,
+        };
+        self.refuse_input(g, who, &request, refusal, started).await
     }
 
     /// Judge `request`, which upstream `server` sent its client, for the
@@ -415,7 +502,6 @@ pub(super) fn id_of(request: &Message) -> Id {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcpdef_core::method;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     /// A client that takes every request and answers none.
@@ -497,7 +583,9 @@ mod tests {
         let _relayed = tokio::spawn(other(elicitation(100)));
         until(&asked, INPUT_WAITING + 1).await;
 
-        let records = mcpdef_audit::read_all(&audit).unwrap();
+        // The gateway's, after the record that says the ledger's format.
+        let mut records = mcpdef_audit::read_all(&audit).unwrap();
+        records.retain(|r| r.kind.as_deref() != Some(mcpdef_audit::LEDGER_KIND));
         let decided = |decision: &str| records.iter().filter(|r| r.decision == decision).count();
         assert_eq!((decided("allow"), decided("deny")), (INPUT_WAITING + 1, 1));
         assert!(records

@@ -11,9 +11,11 @@ use mcpdef_pin::PinStore;
 use mcpdef_sandbox::{WasmComponentUpstream, WasmUpstream};
 use mcpdef_secrets::SecretString;
 use mcpdef_transport::{
-    read_secret, HttpClient, StaticAuth, StdioChild, TlsSettings, TokenAuth, Transport,
+    read_secret, Binding, EgressPolicy, HttpClient, RequestAuth, StaticAuth, StdioChild,
+    TlsProfile, TlsSettings, TokenAuth, Transport,
 };
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,7 +69,8 @@ pub async fn build_gateway(cfg: &Config) -> Result<Gateway> {
 /// tool's definition, so no record of it may name a pinned one as the
 /// definition its call was judged against.
 pub fn build_filter(cfg: &Config) -> Result<Gateway> {
-    warn(cfg);
+    // It lists no tools: what `tools/list` would show is beside the point.
+    say(cfg.unlisted_warnings());
     if let Some(parent) = Path::new(&cfg.gateway.audit).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).ok();
@@ -158,7 +161,11 @@ fn servers(cfg: &Config) -> Vec<Supervised> {
 /// Print what a config does that it should not have to (see
 /// [`Config::warnings`]).
 pub fn warn(cfg: &Config) {
-    for warning in cfg.warnings() {
+    say(cfg.warnings());
+}
+
+fn say(warnings: Vec<String>) {
+    for warning in warnings {
         eprintln!("mcpdef: warning — {warning}");
     }
 }
@@ -264,48 +271,184 @@ async fn read_env(s: &ServerConfig) -> Result<Vec<(String, SecretString)>> {
 }
 
 /// An HTTP upstream's client, with its egress policy, its `[server.auth]`
-/// credentials, and for HTTPS its TLS profile and any `connect_to`. The
-/// credentials and the profile are read off the async workers: a secret a
-/// command writes can take seconds. An `oauth2` token is fetched when the
-/// first request needs it, through the egress guard with the gateway's own
-/// TLS profile, as `fetching` says.
+/// credentials, and for HTTPS its TLS profile and any `connect_to`, as
+/// [`HttpSettings`] reads them.
 async fn http(
     s: &ServerConfig,
     client: HttpClient,
     fetching: &Fetching,
     tls: &TlsSettings,
 ) -> Result<HttpClient> {
-    let mut client = client.with_egress(fetching.egress);
-    match s.credentials() {
-        None => {}
-        Some(Err(e)) => anyhow::bail!("server '{}': [server.auth] {e}", s.id),
-        Some(Ok(UpstreamAuth::Static(credential))) => {
-            let auth = StaticAuth::read(credential)
+    HttpSettings::read(s, fetching, tls).await?.give(client)
+}
+
+/// What an HTTP upstream's client is given: its egress policy, its
+/// `[server.auth]` credentials, and for HTTPS its TLS profile and any
+/// `connect_to`. Read once, they are given to each client made from them,
+/// which share the credentials: an `oauth2` token fetched for one is the
+/// others' too.
+struct HttpSettings {
+    egress: EgressPolicy,
+    auth: Option<Arc<dyn RequestAuth>>,
+    tls: Option<TlsProfile>,
+    connect_to: Option<IpAddr>,
+}
+
+impl HttpSettings {
+    /// `s`'s, read now. The credentials and the profile are read off the
+    /// async workers: a secret a command writes can take seconds. An `oauth2`
+    /// token is fetched when the first request needs it, through the egress
+    /// guard with the gateway's own TLS profile, as `fetching` says.
+    async fn read(s: &ServerConfig, fetching: &Fetching, tls: &TlsSettings) -> Result<Self> {
+        let auth: Option<Arc<dyn RequestAuth>> = match s.credentials() {
+            None => None,
+            Some(Err(e)) => anyhow::bail!("server '{}': [server.auth] {e}", s.id),
+            Some(Ok(UpstreamAuth::Static(credential))) => {
+                Some(Arc::new(StaticAuth::read(credential).await.with_context(
+                    || format!("server '{}': [server.auth]", s.id),
+                )?))
+            }
+            Some(Ok(UpstreamAuth::OAuth2(grant))) => Some(Arc::new(TokenAuth::new(
+                grant,
+                fetching.egress,
+                fetching.tls.clone(),
+            ))),
+        };
+        let mut settings = HttpSettings {
+            egress: fetching.egress,
+            auth,
+            tls: None,
+            connect_to: None,
+        };
+        if !s.is_https() {
+            return Ok(settings);
+        }
+        // The default profile is the one a client already has: Mozilla's
+        // roots alone, with nothing to read.
+        if *tls != TlsSettings::default() {
+            let profile = tls
+                .load_async()
                 .await
-                .with_context(|| format!("server '{}': [server.auth]", s.id))?;
-            client = client.with_auth(Arc::new(auth));
+                .with_context(|| format!("server '{}': reading its TLS profile", s.id))?;
+            settings.tls = Some(profile);
         }
-        Some(Ok(UpstreamAuth::OAuth2(grant))) => {
-            let tokens = TokenAuth::new(grant, fetching.egress, fetching.tls.clone());
-            client = client.with_auth(Arc::new(tokens));
+        settings.connect_to = s.connect_to().map_err(anyhow::Error::msg)?;
+        Ok(settings)
+    }
+
+    /// `client`, given them. Each must be given before its first send.
+    fn give(&self, client: HttpClient) -> Result<HttpClient> {
+        let mut client = client.with_egress(self.egress);
+        if let Some(auth) = &self.auth {
+            client = client.with_auth(Arc::clone(auth));
+        }
+        if let Some(profile) = &self.tls {
+            client = client.with_tls(profile.clone())?;
+        }
+        if let Some(ip) = self.connect_to {
+            client = client.with_connect_to(ip);
+        }
+        Ok(client)
+    }
+}
+
+/// A `[[server]]` entry, as `mcpdef conform --server` opens it: as the
+/// gateway opens it, a connection of its own for each probe. Its environment,
+/// its credentials and its TLS profile are read once, when it is made: a
+/// secret a command writes is not asked for again for each.
+pub struct Probing {
+    target: mcpdef_conform::Target,
+    binding: Option<Binding>,
+    opening: Opening,
+}
+
+/// How each connection to the entry is opened.
+enum Opening {
+    /// Spawned, with its environment, and none of the variables MCPdef reads
+    /// secrets from.
+    Stdio {
+        command: Vec<String>,
+        env: Vec<(String, SecretString)>,
+        withheld: Vec<String>,
+    },
+    /// Reached, with what [`HttpSettings`] gives a client.
+    Http { url: String, settings: HttpSettings },
+}
+
+impl Probing {
+    /// `s`, as `cfg` has the gateway open it: over stdio or HTTP. A `wasm` or
+    /// `wasm-component` module runs in MCPdef's own sandbox, where conform
+    /// does not reach it.
+    pub async fn new(cfg: &Config, s: &ServerConfig) -> Result<Probing> {
+        match s.transport.as_str() {
+            "stdio" => Ok(Probing {
+                target: mcpdef_conform::Target::Stdio {
+                    command: crate::redact::redact_command(&s.command),
+                },
+                binding: None,
+                opening: Opening::Stdio {
+                    command: s.command.clone(),
+                    env: read_env(s).await?,
+                    withheld: cfg.secret_vars(),
+                },
+            }),
+            transport @ ("streamable-http" | "sse") => {
+                let url = s
+                    .url
+                    .clone()
+                    .with_context(|| format!("server '{}': {transport} needs a `url`", s.id))?;
+                let settings =
+                    HttpSettings::read(s, &Fetching::of(cfg), &cfg.upstream_tls(s)).await?;
+                Ok(Probing {
+                    target: mcpdef_conform::Target::Http {
+                        url: crate::redact::redact_url(&url).into_owned(),
+                    },
+                    // As the gateway reaches it: the bridge alone, or
+                    // Streamable HTTP falling back to it.
+                    binding: (transport == "sse").then_some(Binding::Sse),
+                    opening: Opening::Http { url, settings },
+                })
+            }
+            transport @ ("wasm" | "wasm-component") => anyhow::bail!(
+                "server '{}': conform probes a server over stdio or HTTP, and a {transport} \
+                 module runs in MCPdef's own sandbox, where conform does not reach it",
+                s.id
+            ),
+            other => anyhow::bail!("server '{}': unknown transport '{other}'", s.id),
         }
     }
-    if !s.is_https() {
-        return Ok(client);
+
+    /// What the report says was probed: the entry's command, each argument
+    /// with a credential's shape masked, or its URL, each secret in it masked.
+    pub fn target(&self) -> &mcpdef_conform::Target {
+        &self.target
     }
-    // The default profile is the one the client already has: Mozilla's roots
-    // alone, with nothing to read.
-    if *tls != TlsSettings::default() {
-        let profile = tls
-            .load_async()
-            .await
-            .with_context(|| format!("server '{}': reading its TLS profile", s.id))?;
-        client = client.with_tls(profile)?;
+
+    /// The binding the gateway reaches it by from the first request: the
+    /// 2024-11-05 bridge for `transport = "sse"`, and otherwise whichever
+    /// the first answer settles on.
+    pub fn binding(&self) -> Option<Binding> {
+        self.binding
     }
-    if let Some(ip) = s.connect_to().map_err(anyhow::Error::msg)? {
-        client = client.with_connect_to(ip);
+}
+
+impl mcpdef_conform::Dial for Probing {
+    async fn dial(&self, binding: Option<Binding>) -> Result<mcpdef_conform::Connection, String> {
+        let opened = match &self.opening {
+            Opening::Stdio {
+                command,
+                env,
+                withheld,
+            } => StdioChild::spawn_withholding(command, env, withheld)
+                .map(mcpdef_conform::Connection::Stdio)
+                .map_err(anyhow::Error::from),
+            Opening::Http { url, settings } => mcpdef_conform::http_client(url, binding)
+                .map_err(anyhow::Error::from)
+                .and_then(|client| settings.give(client))
+                .map(mcpdef_conform::Connection::Http),
+        };
+        opened.map_err(|e| crate::redact::redact_urls(&format!("{e:#}")).into_owned())
     }
-    Ok(client)
 }
 
 /// The upstream `s` names in `cfg`, as the gateway keeps it running: opened
@@ -322,6 +465,8 @@ pub fn supervised(cfg: &Config, s: &ServerConfig) -> Supervised {
             trip_after: s.trip_after(),
             tls_verify_disabled: s.is_https() && tls.insecure_skip_verify,
             credentials: s.auth.is_some(),
+            isolation: s.isolation,
+            instances: s.instance_limits(),
         },
         connect: opener(cfg, s),
     }
@@ -347,4 +492,60 @@ pub fn opener(cfg: &Config, s: &ServerConfig) -> Connect {
         );
         Box::pin(async move { build_transport(&s, &fetching, &tls, &withheld).await })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn probing(server: &str) -> Result<Probing> {
+        let cfg = Config::parse(&format!("[gateway]\n\n[[server]]\nid = \"x\"\n{server}")).unwrap();
+        Probing::new(&cfg, &cfg.servers[0]).await
+    }
+
+    /// What `mcpdef conform --server` says it probed, and the binding it
+    /// reaches it by from the first request, as the gateway does.
+    #[tokio::test]
+    async fn a_configured_server_is_shown_with_its_secrets_masked() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let stdio = probing(&format!(
+            "transport = \"stdio\"\ncommand = [\"server\", \"--token\", {token:?}]\n"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            *stdio.target(),
+            mcpdef_conform::Target::Stdio {
+                command: vec!["server".into(), "--token".into(), "***".into()]
+            }
+        );
+        assert_eq!(stdio.binding(), None);
+
+        let http = probing(
+            "transport = \"streamable-http\"\nurl = \"http://mcpdef:hunter2@127.0.0.1:9/mcp\"\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *http.target(),
+            mcpdef_conform::Target::Http {
+                url: "http://***:***@127.0.0.1:9/mcp".into()
+            }
+        );
+        assert_eq!(http.binding(), None);
+
+        let sse = probing("transport = \"sse\"\nurl = \"http://127.0.0.1:9/sse\"\n")
+            .await
+            .unwrap();
+        assert_eq!(sse.binding(), Some(Binding::Sse));
+
+        let Err(e) = probing("transport = \"wasm\"\nwasm = \"server.wasm\"\n").await else {
+            panic!("a wasm module is not probed");
+        };
+        assert!(
+            e.to_string()
+                .contains("a wasm module runs in MCPdef's own sandbox"),
+            "{e}"
+        );
+    }
 }

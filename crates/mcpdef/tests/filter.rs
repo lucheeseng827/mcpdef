@@ -146,9 +146,15 @@ fn config(dir: &Path, extra: &str) -> Config {
     cfg
 }
 
-/// The ledger's records, in order.
+/// What the ledger recorded, in order: its records after the first, which
+/// says its format.
 fn records(dir: &Path) -> Vec<Record> {
-    read_all(dir.join("audit.log")).unwrap()
+    let mut all = read_all(dir.join("audit.log")).unwrap();
+    if let Some(first) = all.first() {
+        assert_eq!(first.kind.as_deref(), Some(mcpdef_audit::LEDGER_KIND));
+        all.remove(0);
+    }
+    all
 }
 
 #[tokio::test]
@@ -168,7 +174,8 @@ async fn a_request_is_judged_by_the_server_its_path_names() {
     .await;
     assert_eq!(allowed.status, 200, "{allowed:?}");
     assert_eq!(allowed.decision.as_deref(), Some("allow"));
-    assert_eq!(allowed.record, Some(0));
+    // The ledger's first record after the one that says its format.
+    assert_eq!(allowed.record, Some(1));
 
     // Off it: a 403 with a JSON-RPC error for the client, its id kept.
     let denied = check(
@@ -193,7 +200,7 @@ async fn a_request_is_judged_by_the_server_its_path_names() {
             .starts_with(&format!("MCPdef denied ({rule}):")),
         "{body}"
     );
-    assert_eq!(denied.record, Some(1));
+    assert_eq!(denied.record, Some(2));
 
     // The same tool, on a server whose allowlist names no tool.
     let elsewhere = check(
@@ -234,6 +241,119 @@ async fn a_request_is_judged_by_the_server_its_path_names() {
         (records[2].server.as_str(), records[2].decision.as_str()),
         ("docs", "deny")
     );
+}
+
+/// A child process killed however the test ends.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A proxy routes each request as the client sent it, naming each tool as its
+/// own server does, which MCPdef does not list: `mcpdef filter` judges it so
+/// under each `[gateway] tool_namespace`, and starts under `strict` whatever a
+/// gateway would list, a name two servers give, without prefixes, or one
+/// listed too long, with them.
+#[tokio::test]
+async fn a_call_is_judged_by_its_servers_own_name_under_each_tool_namespace() {
+    use std::io::BufRead as _;
+    let long = format!("list_{}", "x".repeat(50));
+    for namespace in [
+        "",
+        "tool_namespace = \"prefix\"\n",
+        "tool_namespace = \"off\"\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcpdef.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[gateway]\naudit = {audit:?}\nstrict = true\n{namespace}\n\
+                 [gateway.filter]\nlisten = \"127.0.0.1:0\"\n\n\
+                 [[server]]\nid = \"github\"\ntransport = \"streamable-http\"\n\
+                 url = \"http://127.0.0.1:9/mcp\"\nfilter_path = \"/github\"\n\
+                 tools = [\"list_issues\", {long:?}]\n\n\
+                 [[server]]\nid = \"mirror\"\ntransport = \"streamable-http\"\n\
+                 url = \"http://127.0.0.1:9/mcp\"\nfilter_path = \"/mirror\"\n\
+                 tools = [\"list_issues\"]\n",
+                audit = dir.path().join("audit.log"),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(
+            !cfg.check(false).errors.is_empty(),
+            "{namespace}: a gateway would not start with it"
+        );
+
+        let mut child = Command::new(BIN)
+            .args(["filter", "--config"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Kept open while the filter runs: it writes to it.
+        let mut said = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        let _running = Killed(child);
+        let mut before = Vec::new();
+        let ready = loop {
+            let line = said
+                .next()
+                .unwrap_or_else(|| panic!("{namespace}: the filter stopped before it was ready"))
+                .unwrap();
+            if line.contains(" filter ready ") {
+                break line;
+            }
+            before.push(line);
+        };
+        // Nor is anything about the names it would list a warning.
+        assert!(
+            !before.iter().any(|line| line.contains("warning")),
+            "{namespace}: {before:#?}"
+        );
+        let listening = ready.rsplit("listening ").next().unwrap().trim();
+        let base = format!("http://{listening}");
+        for (route, tool, taken) in [
+            ("/github", "list_issues", true),
+            ("/mirror", "list_issues", true),
+            ("/github", long.as_str(), true),
+            ("/github", "github__list_issues", false),
+        ] {
+            let answer = check(&base, "POST", route, Some(&call(tool, json!({}))), &[]).await;
+            assert_eq!(
+                answer.status == 200,
+                taken,
+                "{namespace}: {route} {tool}: {answer:?}"
+            );
+        }
+        let seen: Vec<(String, Option<String>, String)> = records(dir.path())
+            .into_iter()
+            .map(|r| (r.server, r.tool, r.decision))
+            .collect();
+        let seen_as = |server: &str, tool: &str, decision: &str| {
+            (
+                server.to_string(),
+                Some(tool.to_string()),
+                decision.to_string(),
+            )
+        };
+        assert_eq!(
+            seen,
+            [
+                seen_as("github", "list_issues", "allow"),
+                seen_as("mirror", "list_issues", "allow"),
+                seen_as("github", &long, "allow"),
+                seen_as("github", "github__list_issues", "deny"),
+            ],
+            "{namespace}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -732,7 +852,7 @@ async fn a_tokens_challenge_sends_the_client_to_metadata_the_filter_serves() {
     )
     .await;
     assert_eq!(granted.status, 200, "{granted:?}");
-    assert_eq!(granted.record, Some(0));
+    assert_eq!(granted.record, Some(1));
     let records = records(dir.path());
     assert_eq!(records.len(), 1, "a refused credential is not a decision");
     assert_eq!(records[0].agent, "sub:agent-7");

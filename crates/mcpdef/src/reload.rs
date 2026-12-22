@@ -9,8 +9,11 @@
 //! and its settings, the admin listener, TLS turned on or off on either, the
 //! ledger, the auth settings or the wire mode) is refused as
 //! `restart-required`, never half applied. Either way the gateway keeps
-//! serving the configuration it had. Every reload, applied or refused, is
-//! audited.
+//! serving the configuration it had, but for one thing: what a valid config
+//! takes from the client keys (a key it no longer issues, a role it no longer
+//! gives one) is taken before anything else in it is applied, and stays
+//! taken whatever becomes of the rest. Every reload, applied or
+//! refused, is audited.
 //!
 //! A reload also reads the listeners' certificates again, and serves them
 //! from the next connection on: a certificate renewed in its files, with
@@ -24,7 +27,7 @@
 //! with it. The watch sees a change to the bundle as it does to the config.
 
 use crate::bundle::{self, Bundle};
-use crate::config::{Config, GatewayConfig};
+use crate::config::{Config, GatewayConfig, InputCapability};
 use crate::connect::supervised;
 use crate::gateway::{Gateway, InputSettings, Planned, Reconfig, Reconfigured};
 use crate::redact::redact_urls;
@@ -127,9 +130,12 @@ impl Reloads {
 pub enum Outcome {
     /// The gateway runs the configuration it read.
     Applied(Reconfigured),
-    /// The gateway keeps the configuration it had. `rule` says why, as the
-    /// ledger records it: `invalid-config` or `restart-required`, or under
-    /// `--bundle-trust`, `bundle-unverified` or `bundle-older`.
+    /// The gateway keeps the configuration it had, but for what a valid
+    /// config takes from the client keys, which is taken all the same, as
+    /// `reasons` then says: a key it no longer issues, a role it no longer
+    /// gives one. `rule` says why, as the ledger records it:
+    /// `invalid-config` or `restart-required`, or under `--bundle-trust`,
+    /// `bundle-unverified` or `bundle-older`.
     Refused {
         rule: &'static str,
         reasons: Vec<String>,
@@ -455,7 +461,6 @@ impl Reloader {
 
     /// Apply what `read` holds, or say why not: under which rule, and why.
     async fn take(&mut self, read: Read) -> Result<Reconfigured, (&'static str, Vec<String>)> {
-        let invalid = |reason: String| ("invalid-config", vec![reason]);
         let Read {
             config,
             snapshot,
@@ -467,6 +472,32 @@ impl Reloader {
             None => None,
         };
         let config = config.map_err(|reasons| ("invalid-config", reasons))?;
+        // A client key the config no longer issues is refused from here, and
+        // a role it no longer gives a key it keeps is taken, before anything
+        // else in it is applied; and each stays so if the rest is refused: a
+        // revocation that waits on everything else working is not one. The
+        // keys and roles it adds wait for the rest.
+        let taken = self.gateway.narrow_keys_to(&config.issued_keys());
+        for said in taken.said("from now on") {
+            eprintln!("mcpdef: config reload: {said}");
+        }
+        self.take_valid(config, snapshot, bundle)
+            .await
+            .map_err(|(rule, mut reasons)| {
+                reasons.extend(taken.said("all the same"));
+                (rule, reasons)
+            })
+    }
+
+    /// The rest of [`take`](Self::take), for a config that is valid, with the
+    /// bundle that holds it under `--bundle-trust`.
+    async fn take_valid(
+        &mut self,
+        config: Config,
+        snapshot: Snapshot,
+        bundle: Option<Bundle>,
+    ) -> Result<Reconfigured, (&'static str, Vec<String>)> {
+        let invalid = |reason: String| ("invalid-config", vec![reason]);
         let reasons = restart_required(&self.applied, &config, &snapshot);
         if !reasons.is_empty() {
             return Err(("restart-required", reasons));
@@ -480,8 +511,19 @@ impl Reloader {
             self.raise(&config, bundle).await.map_err(invalid)?;
         }
         let report = self.gateway.reconfigure(reconfig).await;
-        // The client keys too: one removed opens nothing from now on, and the
-        // listen streams it opened end.
+        // A server told the roots change that asked for them while
+        // `input_capabilities` did not name them, as one this reload opened
+        // asks as it opens, was refused: it is told to ask again.
+        let roots = |c: &Config| {
+            c.gateway
+                .input_capabilities
+                .contains(&InputCapability::Roots)
+        };
+        if roots(&config) && !roots(&self.applied.config) {
+            self.gateway.roots_changed();
+        }
+        // The client keys too: those it adds, and roles it adds. Those it
+        // removed, and roles it took, were taken before any of this.
         self.gateway.set_keys(config.issued_keys());
         self.gateway
             .set_max_subscriptions(config.gateway.max_subscriptions());

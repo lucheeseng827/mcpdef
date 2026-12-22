@@ -63,17 +63,21 @@ impl Gateway {
                 return denied(id, &dec);
             }
         };
+        // Where the URI is written down, a record, a reason or a log line, it
+        // is held to `URI_KEPT` bytes: what a client sends is no measure of
+        // what the ledger should keep.
+        let kept = clip(uri.as_str(), URI_KEPT);
         let Some(index) = self.route_resource(g, &uri) else {
             let dec = Decision::Deny {
                 rule: "resource-not-allowed".into(),
-                reason: format!("no server's resource allowlist takes '{uri}'"),
+                reason: format!("no server's resource allowlist takes '{kept}'"),
             };
             self.audit_resource(g, who, &dec, "(unrouted)", uri.as_str(), started)
                 .await;
             return denied(id, &dec);
         };
         let slot = &g.upstreams[index];
-        let decision = g.policy.decide_resource(&slot.id, &uri);
+        let decision = held(g.policy.decide_resource(&slot.id, &uri), uri.as_str());
         if !decision.is_allow() {
             self.audit_resource(g, who, &decision, &slot.id, uri.as_str(), started)
                 .await;
@@ -87,7 +91,7 @@ impl Gateway {
             &Value::Null,
             Bucket::Reads,
         );
-        if let Some(dec) = gated {
+        if let Some(dec) = gated.map(|dec| held(dec, uri.as_str())) {
             self.audit_resource(g, who, &dec, &slot.id, uri.as_str(), started)
                 .await;
             return denied(id, &dec);
@@ -99,8 +103,14 @@ impl Gateway {
         if let Some(params) = params.as_object_mut() {
             params.insert("uri".into(), Value::from(uri.as_str()));
         }
-        let outcome = match &slot.conn {
-            Some(up) => {
+        // For a per-caller server, the caller's own instance, opened now if
+        // it has none, and named in each record from here.
+        let serving = self.serving(slot, who).await;
+        let served = who.served_by(serving.as_ref().ok().and_then(|s| s.instance.clone()));
+        let who = &*served;
+        let outcome = match &serving {
+            Ok(serving) => {
+                let up = &*serving.up;
                 let mut req = Message::request(id.clone(), method::RESOURCES_READ, Some(params));
                 up.stamp_offering(&mut req, &self.inner.client_info, &offered);
                 let timeout = g.upstream_timeout;
@@ -110,7 +120,7 @@ impl Gateway {
                     .inspect(|_| slot.answered(up))
                     .map_err(|error| slot.failure(&error, method::RESOURCES_READ, timeout))
             }
-            None => Err(slot.down(None)),
+            Err(dec) => Err(dec.clone()),
         };
         match outcome {
             Ok(mut resp) => {
@@ -131,13 +141,13 @@ impl Gateway {
                         let done = g.policy_rules.transform_result(&ctx, result, None);
                         for (rule, why) in &done.skipped {
                             eprintln!(
-                                "mcpdef: transform rule '{rule}' skipped for resource '{uri}' \
+                                "mcpdef: transform rule '{rule}' skipped for resource '{kept}' \
                                  on '{}': {why}",
                                 slot.id
                             );
                         }
                         fired = done.fired;
-                        if let Some(dec) = done.refused {
+                        if let Some(dec) = done.refused.map(|dec| held(dec, uri.as_str())) {
                             let attrs = Attrs {
                                 transforms: fired,
                                 ..Attrs::default()
@@ -158,13 +168,13 @@ impl Gateway {
                 match inspected {
                     Inspected::Clean => {}
                     Inspected::Warned(f) => eprintln!(
-                        "mcpdef: inspect (warn) — resource '{uri}' on '{}': {}",
+                        "mcpdef: inspect (warn) — resource '{kept}' on '{}': {}",
                         slot.id,
                         f.reason("resource")
                     ),
                     Inspected::Redacted(rules) => {
                         eprintln!(
-                            "mcpdef: inspect (redact) — resource '{uri}' on '{}': redacted what \
+                            "mcpdef: inspect (redact) — resource '{kept}' on '{}': redacted what \
                              {} found",
                             slot.id,
                             rules.join(", ")
@@ -175,7 +185,7 @@ impl Gateway {
                         let dec = Decision::Deny {
                             rule: f.category.rule().to_string(),
                             reason: format!(
-                                "resource '{uri}' on '{}': {}",
+                                "resource '{kept}' on '{}': {}",
                                 slot.id,
                                 blocked(&f, why.as_deref(), "resource")
                             ),
@@ -195,7 +205,7 @@ impl Gateway {
                     Interim::Final => {}
                     Interim::Relay => {
                         let attrs = Attrs {
-                            uri: Some(uri.as_str().to_string()),
+                            uri: Some(kept.to_string()),
                             ..Attrs::default()
                         };
                         self.audit_with(
@@ -214,7 +224,7 @@ impl Gateway {
                     Interim::Refuse(why) => {
                         let dec = Decision::Deny {
                             rule: input::INPUT_REQUIRED.into(),
-                            reason: format!("resource '{uri}' on '{}' {why}", slot.id),
+                            reason: format!("resource '{kept}' on '{}' {why}", slot.id),
                         };
                         self.audit_resource(g, who, &dec, &slot.id, uri.as_str(), started)
                             .await;
@@ -243,6 +253,7 @@ impl Gateway {
                 resp
             }
             Err(dec) => {
+                let dec = held(dec, uri.as_str());
                 self.audit_resource(g, who, &dec, &slot.id, uri.as_str(), started)
                     .await;
                 Message::error(id, -32000, format!("MCPdef error: {}", deny_reason(&dec)))
@@ -306,7 +317,8 @@ impl Gateway {
         }
     }
 
-    /// Audit a `resources/read`, with the URI it named.
+    /// Audit a `resources/read`, with the URI it named, held to `URI_KEPT`
+    /// bytes.
     async fn audit_resource(
         &self,
         g: &Governance,
@@ -334,7 +346,7 @@ impl Gateway {
         attrs: Attrs,
     ) {
         let attrs = Attrs {
-            uri: Some(uri.to_string()),
+            uri: Some(clip(uri, URI_KEPT).to_string()),
             ..attrs
         };
         self.audit_with(
@@ -348,6 +360,18 @@ impl Gateway {
             attrs,
         )
         .await;
+    }
+}
+
+/// `decision`, with the URI `uri` held to `URI_KEPT` bytes in its reason: a
+/// gate that refuses a read names the URI whole.
+fn held(decision: Decision, uri: &str) -> Decision {
+    match decision {
+        Decision::Deny { rule, reason } if uri.len() > URI_KEPT => Decision::Deny {
+            rule,
+            reason: reason.replace(uri, clip(uri, URI_KEPT)),
+        },
+        decision => decision,
     }
 }
 

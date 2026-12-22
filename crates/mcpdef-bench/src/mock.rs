@@ -18,6 +18,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -111,11 +112,39 @@ impl Drop for HttpMock {
 
 /// Start an HTTP mock exposing `tools`.
 pub async fn spawn_http(tools: Vec<MockTool>) -> Result<HttpMock> {
+    serve_http(Served {
+        tools,
+        sessions: None,
+    })
+    .await
+}
+
+/// Start an HTTP mock exposing `tools` that gives each `initialize` a session of
+/// its own, in `Mcp-Session-Id`, as a stateful server does: what a gateway's
+/// per-caller server needs, an instance given no session being refused. The
+/// session is not checked on later requests, so a call straight to the mock,
+/// with none, is answered as one through the gateway is.
+pub async fn spawn_http_sessions(tools: Vec<MockTool>) -> Result<HttpMock> {
+    serve_http(Served {
+        tools,
+        sessions: Some(AtomicU64::new(0)),
+    })
+    .await
+}
+
+/// What an HTTP mock serves, and the count of the sessions it has given, when
+/// it gives them.
+struct Served {
+    tools: Vec<MockTool>,
+    sessions: Option<AtomicU64>,
+}
+
+async fn serve_http(served: Served) -> Result<HttpMock> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let app = Router::new()
-        .route("/mcp", post(handle_http))
-        .with_state(Arc::new(tools));
+        .route("/mcp", post(handle_http).delete(end_session))
+        .with_state(Arc::new(served));
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -125,24 +154,40 @@ pub async fn spawn_http(tools: Vec<MockTool>) -> Result<HttpMock> {
     })
 }
 
-async fn handle_http(State(tools): State<Arc<Vec<MockTool>>>, body: String) -> Response {
+async fn handle_http(State(served): State<Arc<Served>>, body: String) -> Response {
     let Ok(msg) = serde_json::from_str::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid JSON").into_response();
     };
-    match respond(&tools, &msg) {
+    match respond(&served.tools, &msg) {
         Some((reply, delay)) => {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            (
+            let mut resp = (
                 [(header::CONTENT_TYPE, "application/json")],
                 reply.to_string(),
             )
-                .into_response()
+                .into_response();
+            let opens = msg.get("method").and_then(Value::as_str) == Some("initialize");
+            if let (true, Some(sessions)) = (opens, &served.sessions) {
+                let n = sessions.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(id) = header::HeaderValue::from_str(&format!("bench-{n}")) {
+                    resp.headers_mut().insert(SESSION_ID, id);
+                }
+            }
+            resp
         }
         None => StatusCode::ACCEPTED.into_response(),
     }
 }
+
+/// A session's end, as a gateway sends it when it stops an instance.
+async fn end_session() -> StatusCode {
+    StatusCode::OK
+}
+
+/// The header a Streamable HTTP server names a session in.
+const SESSION_ID: &str = "mcp-session-id";
 
 /// Serve `tools` over stdio until stdin closes — the upstream the gateway spawns
 /// for the stdio scenarios.
@@ -235,6 +280,37 @@ mod tests {
         let (reply, delay) = respond(&tools(), &call("missing")).unwrap();
         assert_eq!(reply["error"]["code"], -32602);
         assert!(delay.is_zero());
+    }
+
+    /// The session-giving mock names a new session in each `initialize`'s
+    /// answer, and none in any other; the plain one names none.
+    #[tokio::test]
+    async fn only_the_session_mock_gives_sessions_and_each_initialize_a_new_one() {
+        let client = crate::load::client(Duration::from_secs(10)).unwrap();
+        let post = |url: String, method: &'static str| {
+            let client = client.clone();
+            async move {
+                let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+                let resp = client
+                    .post(url)
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(resp.status().is_success());
+                resp.headers()
+                    .get(SESSION_ID)
+                    .map(|v| v.to_str().unwrap().to_string())
+            }
+        };
+        let with = spawn_http_sessions(tools()).await.unwrap();
+        let first = post(with.url.clone(), "initialize").await;
+        let second = post(with.url.clone(), "initialize").await;
+        assert_eq!(first.as_deref(), Some("bench-1"));
+        assert_eq!(second.as_deref(), Some("bench-2"));
+        assert_eq!(post(with.url.clone(), "tools/list").await, None);
+        let without = spawn_http(tools()).await.unwrap();
+        assert_eq!(post(without.url.clone(), "initialize").await, None);
     }
 
     #[test]

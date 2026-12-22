@@ -967,6 +967,13 @@ pub fn render(discovered: &Discovered, listen: &str) -> String {
     let mut gateway = Table::new();
     gateway["listen"] = value(listen);
     gateway["audit"] = value("./mcpdef-audit/audit.log");
+    // Said, not left to the default: what a client calls each tool is the
+    // first thing a reader of the config needs to know.
+    let mut namespace = value("prefix");
+    if let Some(v) = namespace.as_value_mut() {
+        v.decor_mut().set_suffix(TOOL_NAMESPACE_NOTE);
+    }
+    gateway["tool_namespace"] = namespace;
     let mut inspect = Table::new();
     inspect["mode"] = value("warn");
     gateway["inspect"] = Item::Table(inspect);
@@ -1037,6 +1044,10 @@ pub fn render(discovered: &Discovered, listen: &str) -> String {
     }
     out
 }
+
+/// What `tool_namespace = "prefix"` does, beside it.
+const TOOL_NAMESPACE_NOTE: &str =
+    "  # each tool is listed as <server>__<tool>; \"off\" lists it as its server names it";
 
 const HEADER: &str = "\
 # Written by `mcpdef import` from the MCP servers your clients run. It takes away
@@ -1448,6 +1459,17 @@ mod tests {
         assert!(text.contains("token = { env = \"R\" }"), "{text}");
         assert!(text.contains("mode = \"warn\""), "{text}");
         assert!(text.contains("# - gw, from Claude Code"), "{text}");
+        // It says how its tools are named, and the other way.
+        assert!(
+            text.contains(&format!(
+                "\ntool_namespace = \"prefix\"{TOOL_NAMESPACE_NOTE}\n"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            cfg.gateway.tool_namespace,
+            crate::config::ToolNamespace::Prefix
+        );
         // Every tool, resource and prompt, as before.
         for s in &cfg.servers {
             assert!(s.tools.is_none(), "{}", s.id);

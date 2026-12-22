@@ -33,7 +33,7 @@ documented open-core boundary (the licensing note is under
 [![Image size](https://img.shields.io/docker/image-size/mancube/mcpdef?sort=semver&label=image)](https://hub.docker.com/r/mancube/mcpdef)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/mcpdef)
 
-**Status: released.** The current release is **0.5.0**. Each tagged release
+**Status: released.** The current release is **0.7.0**. Each tagged release
 publishes:
 - signed static binaries for Linux (musl, `x86_64` and `aarch64`) and macOS
   (`x86_64` and `aarch64`), with a CycloneDX SBOM per crate, on the
@@ -43,7 +43,7 @@ publishes:
 - a Homebrew formula, `Formula/mcpdef.rb`, in the GitHub repository.
 
 The main branch carries work for the next release, listed under *Unreleased* in
-[CHANGELOG.md](./CHANGELOG.md); what 0.5.0 contains is its own section there.
+[CHANGELOG.md](./CHANGELOG.md); what 0.7.0 contains is its own section there.
 
 ## See it in action
 
@@ -119,8 +119,9 @@ Every box is one crate in the one binary, and the arrows are the path a single
    against a JWKS and serves the RFC 9728 metadata and challenge. The resulting
    *principal* becomes the audit identity and the input to RBAC.
 3. **Gateway loop.** Answers `initialize`, `tools/list` and `ping` itself, listing
-   each tool name once (a name two servers offer is reported, or kept apart
-   with `tool_namespace = "prefix"`), routes `tools/call` through the gates,
+   each tool as `<server>__<tool>`, so a name says which server a call goes to
+   (`tool_namespace = "off"` lists each as its server names it), routes
+   `tools/call` through the gates,
    gathers `resources/list` and `prompts/list` from every server, routes each
    `resources/read`, `prompts/get` and `completion/complete` through the same
    gates to the server that has what it names, and refuses everything else:
@@ -170,14 +171,17 @@ deny      = ["delete_*"]                            # deny wins over allow
 ```
 
 ```sh
-mcpdef up   --config mcpdef.toml          # serve your clients over Streamable HTTP
-mcpdef call list_issues --args '{}'       # one governed call from the CLI (audited)
-mcpdef audit tail --format ocsf           # stream the tamper-evident ledger to a SIEM
+mcpdef up   --config mcpdef.toml              # serve your clients over Streamable HTTP
+mcpdef call github__list_issues --args '{}'   # one governed call from the CLI (audited)
+mcpdef audit tail --format ocsf               # stream the tamper-evident ledger to a SIEM
 ```
 
 Then point an MCP client at it — Claude Code / Cursor over stdio (`mcpdef run
 --config mcpdef.toml`), or any Streamable-HTTP client at
-`http://127.0.0.1:7878/mcp`. Remote **HTTP** servers and untrusted
+`http://127.0.0.1:7878/mcp`. It sees each tool as `<server>__<tool>`,
+`github__list_issues` here, and calls it so; the allowlist, the ledger and the
+pins name it as the server does. `[gateway] tool_namespace = "off"` lists the
+servers' own names. Remote **HTTP** servers and untrusted
 **WASM-sandboxed** servers are declared the same way — see
 [Usage / config sketch](#usage--config-sketch) for all three transports and
 [docs/CONFIG.md](./docs/CONFIG.md) for every knob.
@@ -268,7 +272,7 @@ ID           TRANSPORT        PROFILE    ALLOWLISTED TOOLS              DENY
 mock         stdio            -          echo                           delete_*
 1 server(s) governed · allowlist deny-by-default · `mcpdef tools list` for the live tool list
 
-$ ./target/debug/mcpdef call echo --args '{"msg":"hi"}' --config quickstart.toml
+$ ./target/debug/mcpdef call mock__echo --args '{"msg":"hi"}' --config quickstart.toml
 echo: {"msg":"hi"}
 ```
 
@@ -277,17 +281,19 @@ tool-execution error (so the model can self-correct), exits non-zero, and is
 **always audited**:
 
 ```text
-$ ./target/debug/mcpdef call delete_repo --args '{"name":"prod"}' --config quickstart.toml
+$ ./target/debug/mcpdef call mock__delete_repo --args '{"name":"prod"}' --config quickstart.toml
 Error: MCPdef denied: tool 'delete_repo' matches deny pattern 'delete_*' for 'mock'
 ```
 
-Both calls landed in the hash-linked ledger as tamper-evident records (one JSON
-line each — the full schema is in [docs/CONFIG.md](./docs/CONFIG.md#data-formats--compatibility)):
+Both calls landed in the hash-linked ledger as tamper-evident records, after the
+record a new ledger begins with, which says its format (one JSON line each — the
+full schema is in [docs/CONFIG.md](./docs/CONFIG.md#data-formats--compatibility)):
 
 ```text
-$ ./target/debug/mcpdef audit tail --config quickstart.toml -n 2
-{"seq":0,"ts_unix_ms":1792105019113,"agent":"agent:unknown","server":"mock","method":"tools/call","tool":"echo","decision":"allow","latency_ms":0,"tool_digest":"sha256:78648b5820705e7965f0b70303a12c863250e9f149eee19771ff081b09917c88","prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"d9943be433b73a46520eb0581ecb9c5124992eec0223080456a86d3d0e0a6200"}
-{"seq":1,"ts_unix_ms":1792105019128,"agent":"agent:unknown","server":"mock","method":"tools/call","tool":"delete_repo","decision":"deny","rule":"deny-glob","latency_ms":0,"tool_digest":"sha256:8d017d929bca733cb56880804b769c456666e00355542f9240638c9abbb05c8c","prev_hash":"d9943be433b73a46520eb0581ecb9c5124992eec0223080456a86d3d0e0a6200","hash":"25efafd3189176952f679b50ea5aee711188aaf04b4b9aa345d9068c8ff88e59"}
+$ ./target/debug/mcpdef audit tail --config quickstart.toml -n 3
+{"seq":0,"ts_unix_ms":1795857908874,"agent":"mcpdef","server":"(ledger)","method":"format","decision":"allow","latency_ms":0,"kind":"ledger","ledger_format":1,"prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"9a621f130e8fee2d923ec9fb96d51c6b50cf2f34922ecb67803fcf2eea45bf91"}
+{"seq":1,"ts_unix_ms":1795857908874,"agent":"agent:unknown","server":"mock","method":"tools/call","tool":"echo","decision":"allow","latency_ms":0,"tool_digest":"sha256:78648b5820705e7965f0b70303a12c863250e9f149eee19771ff081b09917c88","prev_hash":"9a621f130e8fee2d923ec9fb96d51c6b50cf2f34922ecb67803fcf2eea45bf91","hash":"28f9d63ed0d0ffae0b1192672252988e10f8b7d3758da0c837fd0deeee120fc5"}
+{"seq":2,"ts_unix_ms":1795857908885,"agent":"agent:unknown","server":"mock","method":"tools/call","tool":"delete_repo","decision":"deny","rule":"deny-glob","latency_ms":0,"tool_digest":"sha256:8d017d929bca733cb56880804b769c456666e00355542f9240638c9abbb05c8c","prev_hash":"28f9d63ed0d0ffae0b1192672252988e10f8b7d3758da0c837fd0deeee120fc5","hash":"d185b5f39d3a2cf2a2d9753fbbb45e5e9770f9a2fd409e2420c6edf3a11b9d57"}
 ```
 
 The chain is verifiable offline — any edit or deletion of an *interior* record
@@ -299,7 +305,7 @@ proves internal consistency only. Procedure in
 
 ```text
 $ ./target/debug/mcpdef audit verify --config quickstart.toml
-chain OK · 2 record(s) · head=25efafd3189176952f679b50ea5aee711188aaf04b4b9aa345d9068c8ff88e59
+chain OK · 3 record(s) · head=d185b5f39d3a2cf2a2d9753fbbb45e5e9770f9a2fd409e2420c6edf3a11b9d57
 ```
 
 Finally, serve it to MCP clients over Streamable HTTP (`mcpdef up` =
@@ -307,15 +313,16 @@ Finally, serve it to MCP clients over Streamable HTTP (`mcpdef up` =
 
 ```text
 $ ./target/debug/mcpdef up --config quickstart.toml
-mcpdef 0.6.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
+mcpdef 0.7.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
 
 $ curl -s -X POST http://127.0.0.1:7878/mcp \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-{"jsonrpc":"2.0","id":1,"result":{"tools":[{"_meta":{"mcpdef/server":"mock"},"description":"echo arguments back","inputSchema":{"type":"object"},"name":"echo"}]}}
+{"jsonrpc":"2.0","id":1,"result":{"tools":[{"_meta":{"mcpdef/server":"mock"},"description":"echo arguments back","inputSchema":{"type":"object"},"name":"mock__echo"}]}}
 ```
 
-`tools/list` shows only the allowlisted surface (`delete_repo` is hidden), and
-SIEM export streams from the same ledger:
+`tools/list` shows only the allowlisted surface (`delete_repo` is hidden), each
+tool by its server's prefix and its own name, and SIEM export streams from the
+same ledger:
 `mcpdef audit tail --format ocsf | your-siem-forwarder` (also `cef`/`syslog`/`json`/`otlp`).
 
 Safety and audit are **never paywalled**: the complete data path — transport
@@ -335,7 +342,7 @@ $ mcpdef up
 mcpdef: there is no mcpdef.toml here, so one is written from what your clients run:
   mock: ./mock_mcp_server (from Claude Code)
 mcpdef: wrote mcpdef.toml. Point a client at the gateway with `mcpdef connect <client> --write --replace`: it also takes the servers the gateway fronts out of the file it writes, so that the client does not see their tools twice, and names any it still has in another file
-mcpdef 0.6.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
+mcpdef 0.7.0 ready · 1 upstream(s) · audit ./mcpdef-audit/audit.log · listening streamable-http 127.0.0.1:7878
 ```
 
 Then, in another shell, point the client at the gateway:
@@ -347,7 +354,8 @@ took mock out of .mcp.json: the client reaches it through the gateway now
 ```
 
 - **Nothing is taken away.** The config lets through every tool, resource and
-  prompt each server offers.
+  prompt each server offers. A client sees each tool as `<server>__<tool>`,
+  `mock__echo` here: the config says `tool_namespace = "prefix"`.
 - **What it adds is the record.** Every call goes in the audit ledger, and
   inspection warns about what it finds without blocking it.
 - **A variable the client fills in** (`${GITHUB_TOKEN}`, `${env:API_KEY}`)
@@ -394,7 +402,7 @@ refusal reaches the client from Envoy as a `403` with a JSON-RPC error:
 
 ```text
 $ mcpdef filter --config mcpdef.toml
-mcpdef 0.6.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
+mcpdef 0.7.0 filter ready · 1 server(s) routed · audit /var/lib/mcpdef/audit.log · listening 127.0.0.1:7880
 ```
 
 As with a hook, what only the path sees, a server's tool definitions and
@@ -498,7 +506,7 @@ Install the release binary, from the release archives:
 cargo binstall mcpdef                       # the release binary, in seconds
 cargo install mcpdef --locked               # or compile it: the gateway alone
 cargo install mcpdef --locked --features mock   # with the quickstart's demo server
-docker pull mancube/mcpdef:v0.6.0           # or the container image
+docker pull mancube/mcpdef:v0.7.0           # or the container image
 ```
 
 Or build the binary `mcpdef`:
@@ -568,12 +576,14 @@ mcpdef run  --config mcpdef.toml                     # serve the client over std
 mcpdef import --out mcpdef.toml                    # a config fronting the MCP servers your clients already run
 mcpdef hook install --write                        # or no gateway: Claude Code (or --client codex) asks MCPdef first
 mcpdef filter                                      # or behind Envoy: its ext_authz filter asks MCPdef about each request
-mcpdef call list_issues --args '{}'                # one-shot governed tool call (audited)
+mcpdef call github__list_issues --args '{}'        # one-shot governed tool call (audited)
 mcpdef tools list --cost                           # what each server's tools cost every agent's context
 mcpdef audit verify                                # offline chain check (--head/--count: verify against a seal)
 mcpdef audit tail --format ocsf                    # SIEM export (also cef/syslog/json/otlp)
 mcpdef receipts export --key mcpdef-receipts.jwk   # tool calls as signed receipts anyone can check offline
 mcpdef pin && mcpdef diff-tools                      # approve tool definitions / detect rug-pulls
+mcpdef conform https://mcp.example.com/mcp         # what a server speaks, and its tools' hygiene, calling none
+mcpdef conform --server github --require 'tools.*' # a configured server, as the gateway opens it; non-zero on a finding
 mcpdef bundle apply mcpdef-8.bundle --trust keys.json  # a signed policy update, never an older one
 mcpdef up --bundle-trust keys.json                 # and run only a config a signed bundle holds
 ```
@@ -587,11 +597,12 @@ The same docs are readable online, with no GitHub account or checkout needed, at
 |---|---|
 | [README.md](./README.md) | This file — overview, the gap, a verified quickstart session + audit record, install, the boundary note. |
 | [docs/CONFIG.md](./docs/CONFIG.md) | **Reference.** Every knob: `mcpdef.toml` keys (gateway, auth, rate limits, egress, roles, profiles, servers/sandbox), CLI flags, on-disk data formats (ledger, pin store). |
+| [docs/STABILITY.md](./docs/STABILITY.md) | **Policy.** What 1.0's version number covers and what it does not, and the format each file MCPdef keeps says. |
 | [docs/API.md](./docs/API.md) | **Reference.** The wire surface as built: HTTP listener endpoints + status codes, the MCP method dispatch, the `tools/call` gate order and every deny rule/error a client can see. |
-| [docs/WIRE.md](./docs/WIRE.md) | **Reference.** The two MCP eras — legacy `2025-11-25` and stateless `2026-07-28` — what each revision changed, how to pick one per listener and per upstream, and which parts of the newer revision are not implemented yet. |
+| [docs/WIRE.md](./docs/WIRE.md) | **Reference.** The two MCP eras — legacy `2025-11-25` and stateless `2026-07-28` — what each revision changed, how to pick one per listener and per upstream, and what is left out by decision, and why. |
 | [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) | **Reference.** What the gateway adds to a call, measured on a named machine for both Linux builds; where a call's time goes; the bar it is held to, row by row, including the rows it does not meet yet; and how to measure it yourself. |
-| [docs/OPERATIONS.md](./docs/OPERATIONS.md) | **Runbook.** Deploy, what state to back up, the audit-ledger verification procedure (incl. out-of-band seals), monitoring, symptom-first troubleshooting, security posture. |
-| [docs/DEPLOY.md](./docs/DEPLOY.md) | **Deploy.** Run on a cloud VM (docker/podman-compose) or Kubernetes (the [`deploy/helm/mcpdef`](./deploy/helm/mcpdef) chart), plus the importable Grafana dashboard. |
+| [docs/OPERATIONS.md](./docs/OPERATIONS.md) | **Runbook.** Deploy, what state to back up, the audit-ledger verification procedure (incl. out-of-band seals), probing a server before fronting it, an upstream for each caller, monitoring, symptom-first troubleshooting, security posture. |
+| [docs/DEPLOY.md](./docs/DEPLOY.md) | **Deploy.** Run on a cloud VM (docker/podman-compose) or Kubernetes (the [`deploy/helm/mcpdef`](./deploy/helm/mcpdef) chart), plus the importable Grafana dashboard, and a dagron workflow's tool calls through the gateway. |
 | [docs/SSO.md](./docs/SSO.md) | **Guide.** Signing in to the console at Keycloak, Entra ID, Okta, Google, authentik or any OpenID Connect provider: `mcpdef sso init`, each provider's particulars, and what to do when it does not work. |
 | [docs/SAML.md](./docs/SAML.md) | **Guide.** SAML sign-in to the console through a broker: why, a compose file to try it, and ADFS, Entra ID, Okta and Shibboleth behind Keycloak. |
 | [docs/DOCKERHUB.md](./docs/DOCKERHUB.md) | The published container image — tags, a quick `docker run`, and where MCPdef fits in a stack. |
@@ -609,12 +620,12 @@ The crate layout is in the table below.
 
 ## Status
 
-**0.6.0.** The design doc set is complete, and the gateway ships as a
+**0.7.0.** The design doc set is complete, and the gateway ships as a
 working Cargo workspace under [`crates/`](./crates):
 
 | Crate | Role |
 |---|---|
-| [`mcpdef`](./crates/mcpdef) | the single binary — config, the gateway proxy loop, the downstream **Streamable HTTP listener** (`run --http` / `up`, with **OAuth 2.1** termination + **RBAC**, and **TLS** from files or a local CA of its own), CLI (`run`/`up`/`import`/`hook`/`hook install`/`filter`/`bridge`/`connect`/`call`/`validate`/`doctor`/`version`/`servers list`/`tools list`/`audit verify`/`audit tail`/`receipts key`/`receipts jwks`/`receipts export`/`receipts verify`/`bundle key`/`bundle jwks`/`bundle sign`/`bundle verify`/`bundle apply`/`egress show`/`tls init`/`tls show`/`tls export-ca`/`tls issue`/`tls revoke`/`tls pin`/`pin`/`diff-tools`) |
+| [`mcpdef`](./crates/mcpdef) | the single binary — config, the gateway proxy loop, the downstream **Streamable HTTP listener** (`run --http` / `up`, with **OAuth 2.1** termination + **RBAC**, and **TLS** from files or a local CA of its own), CLI (`run`/`up`/`import`/`hook`/`hook install`/`filter`/`bridge`/`connect`/`call`/`validate`/`doctor`/`version`/`servers list`/`tools list`/`audit verify`/`audit tail`/`receipts key`/`receipts jwks`/`receipts export`/`receipts verify`/`bundle key`/`bundle jwks`/`bundle sign`/`bundle verify`/`bundle apply`/`egress show`/`tls init`/`tls show`/`tls export-ca`/`tls issue`/`tls revoke`/`tls pin`/`pin`/`diff-tools`/`conform`) |
 | [`mcpdef-core`](./crates/mcpdef-core) | the normalized JSON-RPC 2.0 envelope + MCP method/decision types (MCPdef's own — the project has no MCP SDK dependency) |
 | [`mcpdef-transport`](./crates/mcpdef-transport) | the `Transport` trait + stdio child (with **token-broker env injection**), **Streamable HTTP + legacy HTTP+SSE bridge**, a call's **progress handed on as it is read**, an upstream's **own streams** (a 2025-11-25 server's `GET` stream, a 2026-07-28 server's `subscriptions/listen`), a server's **requests answered by the call they came for**, and the **egress/SSRF guard** (metadata block + DNS pinning) |
 | [`mcpdef-sandbox`](./crates/mcpdef-sandbox) | the **in-path WASM sandbox** — run an untrusted MCP server under **Wasmtime** behind the same `Transport` seam, with **fuel** (CPU) + **memory** caps and an **optional wall-clock deadline** (epoch). Two paths: a **core module** against an **empty linker** (zero ambient capability — no fs/net/clock), or a **`wasm32-wasip2` component** (the `mcpdef:server` WIT world) under **capability-scoped WASI** whose only grant is outbound TCP, gated by a **per-destination egress allowlist** (default deny-all; reuses the egress IP classification) |
@@ -622,6 +633,7 @@ working Cargo workspace under [`crates/`](./crates):
 | [`mcpdef-secrets`](./crates/mcpdef-secrets) | **secret references** — a value from a file, a variable or the config itself, read when needed into memory wiped on drop, and never printed |
 | [`mcpdef-auth`](./crates/mcpdef-auth) | the **OAuth 2.1 Resource Server** — per-request bearer JWT validation against a JWKS (asymmetric-only, algorithm-confusion-safe), RFC 8707/9068 audience, RFC 9728 Protected Resource Metadata + `WWW-Authenticate` challenge |
 | [`mcpdef-pin`](./crates/mcpdef-pin) | **tool-def pinning + rug-pull detection** — canonical tool-def hashing, a persistent pin store, and each drift graded `info`/`risky`/`breaking` |
+| [`mcpdef-conform`](./crates/mcpdef-conform) | **probing a server without calling a tool** — the revisions it speaks, its handshake and sessions, its tools' schemas, names, descriptions, annotation claims and pin digests, and how it refuses what it does not serve; what `mcpdef conform` runs |
 | [`mcpdef-ratelimit`](./crates/mcpdef-ratelimit) | **token-bucket rate limiting** (per-tool + global) for the `tools/call` hot path |
 | [`mcpdef-inspect`](./crates/mcpdef-inspect) | **inline injection / secret-exfil scanning** — a rule pack over tool descriptions (at connect) + tool-call results (per call), with off/warn/enforce/redact modes |
 | [`mcpdef-audit`](./crates/mcpdef-audit) | the append-only, hash-linked, tamper-evident ledger + offline `verify` + OCSF/CEF/syslog SIEM export + OTLP spans + signed receipts |
@@ -657,7 +669,14 @@ availability with
 **per-call upstream timeout**, five minutes unless set (a wedged upstream is failed as `upstream-timeout`,
 not left to hang), and it **supervises its upstreams**: they open in parallel, one
 that cannot start does not stop the gateway, and one that goes down is restarted
-with backoff while calls to it fail fast (`upstream-down`). It **reloads its config**
+with backoff while calls to it fail fast (`upstream-down`). A server set to
+`isolation = "per-caller"` gives each caller an **upstream of its own**, a process or
+an HTTP session opened by the caller's first request, at most `max_instances` at once
+and stopped once idle. No other caller's request reaches a caller's process, or what it
+keeps, a browser's pages and sign-ins say. Over HTTP, callers are kept apart as far as the
+server keeps each session's state apart, which MCPdef cannot check: one that keys its state
+on the credentials it is sent, the same for every caller, needs a process per caller, over
+stdio ([OPERATIONS.md](./docs/OPERATIONS.md#an-upstream-for-each-caller)). It **reloads its config**
 on `SIGHUP`, or on a change with `[gateway] watch_config`, whole or not at all and
 without dropping a call in flight. Clients reach mcpdef over **stdio** or the **downstream
 Streamable HTTP listener** (`mcpdef run --http`) — `Origin`-validated (cross-site →
@@ -709,9 +728,14 @@ reusing the egress IP classification so cloud-metadata/special-use is always
 blocked). The same governance (allowlist, RBAC, audit) applies to either as to any
 other upstream. The tamper-evident ledger is reachable and SIEM-exportable from
 the CLI (`mcpdef audit verify` / `mcpdef audit tail --format ocsf`). For demos and scripts, **`mcpdef up`** is
-shorthand for `run --http` and **`mcpdef call <tool>`** invokes a single tool through
-the governance path (allowlist/profiles/pinning/rate-limit + audit; RBAC gates
-authenticated HTTP callers, not this local CLI) and prints the result. Driven by one
+shorthand for `run --http` and **`mcpdef call <tool>`** invokes a single tool, by the
+name `tools/list` gives it, through the governance path (allowlist/profiles/pinning/rate-limit + audit; RBAC gates
+authenticated HTTP callers, not this local CLI) and prints the result. **`mcpdef conform`**
+probes a server before it is fronted, calling none of its tools: the revisions it speaks,
+how its session opens and ends, each tool's digest and hygiene, and how it refuses what it
+does not serve. Each file it begins or writes, a ledger among them, says its format, and one
+of a newer format than this release knows is refused, not misread: [docs/STABILITY.md](./docs/STABILITY.md) says
+what 1.0 keeps. Driven by one
 [`mcpdef.toml`](./mcpdef.example.toml). Speaks MCP **2025-11-25** by default and the stateless
 **2026-07-28** revision when asked: `[gateway] wire` picks what the listener
 serves, `[[server]] spec` what each upstream speaks, and one gateway can front
@@ -723,9 +747,9 @@ what each era gets, and what is left out and why.
 ```sh
 cargo run -p mcpdef -- validate --config mcpdef.example.toml
 cargo run -p mcpdef -- up --config mcpdef.example.toml          # bring it up over Streamable HTTP (= run --http)
-cargo run -p mcpdef -- call list_issues --args '{}' --config mcpdef.example.toml  # one-shot governed tool call
+cargo run -p mcpdef -- call github__list_issues --args '{}' --config mcpdef.example.toml  # one-shot governed tool call
 cargo run -p mcpdef -- audit verify    # offline hash-chain check
-cargo test --workspace  # 1,532 tests: unit + stdio/HTTP transports + streamed answers + cancellation + listen streams + server requests (relay, MRTR bridge) + TLS/mTLS + egress + policy + pin (drift grades) + bundles + rate-limit + OAuth/RBAC + wasm-sandbox + inspect + ledger + receipts + hook + filter + OTel + console API + CLI
+cargo test --workspace  # 1,696 tests: unit + stdio/HTTP transports + streamed answers + cancellation + listen streams + server requests (relay, MRTR bridge) + per-caller upstreams + conform + TLS/mTLS + egress + policy + pin (drift grades) + bundles + rate-limit + OAuth/RBAC + wasm-sandbox + inspect + ledger + file formats (0.6.0's files) + receipts + hook + filter + OTel + console API + CLI
 ```
 
 The **policy-as-code** engine's `transform` rules (Phase 3) now rewrite a tool

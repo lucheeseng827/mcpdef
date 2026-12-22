@@ -6,13 +6,23 @@
 //!   record shape that gateway writes: an allowed and a denied call, an unknown
 //!   tool, and a forwarded method with no tool. It also holds caller-chosen tool
 //!   names carrying a quote, a backslash, non-ASCII, CR/LF and a raw U+001F (seq 6).
-//! - `fixtures/readme-example.jsonl` is the two-record example in the README.
+//! - `fixtures/readme-example.jsonl` is the README's example: two calls, after
+//!   the record that says the ledger's format.
+//! - `fixtures/ledger-0.6.0.jsonl` was written by the `mcpdef-oss-v0.6.0` build:
+//!   fourteen records appended through its audit code, between them every
+//!   member and kind of record its gateway writes, then a bundle applied with
+//!   `mcpdef bundle apply` and two calls judged by `mcpdef hook`. Like every
+//!   ledger before this release's, it says no format: it is format 1.
 
-use mcpdef_audit::{read_all, verify, Attrs, Entry, ExportFormat, Ledger, Record};
+use mcpdef_audit::{
+    find, ledger_format, page, read_all, verify, Attrs, Entry, ExportFormat, Filter, Follow,
+    Ledger, Record, LEDGER_KIND,
+};
 use mcpdef_core::Decision;
 use std::path::{Path, PathBuf};
 
 const HEAD_0_2_1: &str = "3123105e204e1fe4d458de731b426d850ab354936a93afee6d3795eea7c23582";
+const HEAD_0_6_0: &str = "01a502480f6e9643bfab1cf29580992df4ce161e2abcb447c5ef3a796983ce75";
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -75,7 +85,7 @@ fn its_records_export_exactly_as_0_2_1_did() {
 fn the_readme_example_verifies() {
     let report = verify(fixture("readme-example.jsonl")).unwrap();
     assert!(report.ok());
-    assert_eq!(report.records, 2);
+    assert_eq!(report.records, 3);
 }
 
 #[test]
@@ -154,4 +164,87 @@ fn a_new_record_never_holds_the_separator() {
     let report = verify(&path).unwrap();
     assert!(report.ok());
     assert!(report.ambiguous.is_empty());
+}
+
+#[test]
+fn a_0_6_0_ledger_verifies_and_is_format_1() {
+    let path = fixture("ledger-0.6.0.jsonl");
+    let report = verify(&path).unwrap();
+    assert!(report.ok(), "broken at {:?}", report.broken_at);
+    assert_eq!((report.records, report.head.as_str()), (17, HEAD_0_6_0));
+    assert!(report.ambiguous.is_empty());
+    assert_eq!(ledger_format(&path).unwrap(), 1);
+
+    // Each record reads with every member it holds known, and writes back
+    // byte for byte; each exports.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let kinds: Vec<Option<String>> = text
+        .lines()
+        .map(|line| {
+            let rec: Record = serde_json::from_str(line).unwrap();
+            assert!(rec.extra.is_empty(), "{line}");
+            assert_eq!(rec.export(ExportFormat::Json).unwrap(), line);
+            for format in [ExportFormat::Ocsf, ExportFormat::Cef, ExportFormat::Syslog] {
+                assert!(rec.export(format).is_some(), "{format:?}: {line}");
+            }
+            rec.kind
+        })
+        .collect();
+    for kind in ["admin", "reload", "upstream"] {
+        assert!(kinds.contains(&Some(kind.to_string())), "{kind}");
+    }
+}
+
+/// What reads a ledger reads 0.6.0's: newest first, by its number, and as it
+/// comes.
+#[test]
+fn each_reader_reads_a_0_6_0_ledger() {
+    let path = fixture("ledger-0.6.0.jsonl");
+    let all = Filter::default();
+    let newest = page(&path, None, 3, &all, u64::MAX).unwrap();
+    let seqs: Vec<u64> = newest.records.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, [16, 15, 14]);
+    assert_eq!(
+        find(&path, 0).unwrap().unwrap().tool.as_deref(),
+        Some("list_issues")
+    );
+    let hooked: Vec<u64> = Follow::start(&path)
+        .unwrap()
+        .read(100)
+        .unwrap()
+        .into_iter()
+        .filter(|(r, _)| r.hook.is_some())
+        .map(|(r, _)| r.seq)
+        .collect();
+    assert_eq!(hooked, [5, 15, 16]);
+}
+
+/// A gateway goes on with a 0.6.0 ledger's chain, and does not put a record
+/// that says a format in the middle of it: a ledger says its format first, or
+/// not at all.
+#[test]
+fn a_gateway_resumes_the_chain_of_a_0_6_0_ledger_and_says_no_format_in_it() {
+    let (_dir, path) = copy_of("ledger-0.6.0.jsonl");
+    let mut led = Ledger::open(&path).unwrap();
+    assert_eq!((led.head(), led.next_seq()), (HEAD_0_6_0, 17));
+    let rec = led
+        .append(Entry {
+            agent: "agent:test".into(),
+            server: "github".into(),
+            method: Some("tools/call".into()),
+            tool: Some("list_issues".into()),
+            decision: Decision::Allow,
+            latency_ms: 1,
+            attrs: Attrs::default(),
+        })
+        .unwrap();
+    assert_eq!((rec.seq, rec.prev_hash.as_str()), (17, HEAD_0_6_0));
+    let records = read_all(&path).unwrap();
+    assert!(records
+        .iter()
+        .all(|r| r.kind.as_deref() != Some(LEDGER_KIND)));
+    assert_eq!(ledger_format(&path).unwrap(), 1);
+    let report = verify(&path).unwrap();
+    assert!(report.ok(), "broken at {:?}", report.broken_at);
+    assert_eq!(report.records, 18);
 }

@@ -36,6 +36,7 @@ mcpdef-policy.workspace = true
 mcpdef-audit.workspace = true
 mcpdef-inspect.workspace = true
 mcpdef-pin.workspace = true
+mcpdef-conform.workspace = true
 mcpdef-ratelimit.workspace = true
 mcpdef-auth.workspace = true
 mcpdef-sandbox.workspace = true

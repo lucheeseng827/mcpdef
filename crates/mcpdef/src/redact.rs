@@ -69,6 +69,19 @@ pub fn redact_urls(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `command`, a server's command line, with each argument that holds a
+/// credential's shape shown as `***`, as `validate` warns of one: in an
+/// option's value, `--token=…`, as well as on its own.
+pub fn redact_command(command: &[String]) -> Vec<String> {
+    command
+        .iter()
+        .map(|arg| match shaped(arg) {
+            true => MASK.to_string(),
+            false => arg.clone(),
+        })
+        .collect()
+}
+
 /// Mask what `url` holds that is secret. Whether it held any.
 fn mask(url: &mut url::Url) -> bool {
     let mut masked = false;
@@ -152,6 +165,34 @@ mod tests {
     /// A GitHub token's shape, built here so no source file holds one.
     fn github_token() -> String {
         format!("ghp_{}", "a1B2c3D4e5".repeat(4))
+    }
+
+    #[test]
+    fn an_argument_with_a_credentials_shape_is_masked() {
+        let token = github_token();
+        let command: Vec<String> = [
+            "npx",
+            "-y",
+            "server",
+            "--token",
+            token.as_str(),
+            &format!("--key={token}"),
+            "--port=8080",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        assert_eq!(
+            redact_command(&command),
+            [
+                "npx",
+                "-y",
+                "server",
+                "--token",
+                "***",
+                "***",
+                "--port=8080"
+            ]
+        );
     }
 
     #[test]

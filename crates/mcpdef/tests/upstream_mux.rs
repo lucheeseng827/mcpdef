@@ -115,9 +115,11 @@ async fn through_the_gateway_a_late_reply_never_answers_the_next_call() {
     assert_eq!(next.id, Some(Id::Num(2)));
 
     drop(gw);
+    // After the record that says the ledger's format.
     let rules: Vec<Option<String>> = std::fs::read_to_string(&audit)
         .unwrap()
         .lines()
+        .skip(1)
         .map(|l| serde_json::from_str::<Record>(l).unwrap().rule)
         .collect();
     assert_eq!(rules, [Some("upstream-timeout".to_string()), None]);

@@ -236,7 +236,7 @@ async fn from_a_clean_state_to_a_governed_call_over_https_in_under_a_minute() {
         &url,
         2,
         "tools/call",
-        json!({ "name": "echo", "arguments": { "q": "over tls" } }),
+        json!({ "name": "mock__echo", "arguments": { "q": "over tls" } }),
     )
     .await;
     assert_eq!(echoed["result"]["isError"], json!(false), "{echoed}");
@@ -249,7 +249,7 @@ async fn from_a_clean_state_to_a_governed_call_over_https_in_under_a_minute() {
         &url,
         3,
         "tools/call",
-        json!({ "name": "delete_repo", "arguments": {} }),
+        json!({ "name": "mock__delete_repo", "arguments": {} }),
     )
     .await;
     assert_eq!(denied["result"]["isError"], json!(true), "{denied}");

@@ -31,11 +31,12 @@ async fn start(text: &str) -> Gateway {
     build_gateway(&config).await.unwrap()
 }
 
-async fn echo(gw: &Gateway) -> String {
+/// A call to `server`'s `echo`, by the name the gateway lists it by.
+async fn echo(gw: &Gateway, server: &str) -> String {
     let call = Message::request(
         Id::Num(1),
         method::TOOLS_CALL,
-        Some(json!({ "name": "echo", "arguments": {} })),
+        Some(json!({ "name": format!("{server}__echo"), "arguments": {} })),
     );
     let reply = gw.handle(call).await.unwrap().expect("a reply");
     reply.result.as_ref().expect("a result")["content"][0]["text"]
@@ -76,7 +77,7 @@ async fn a_private_ca_upstream_is_served_with_its_ca_and_refused_without() {
         &format!("[server.tls]\nca = [{ca:?}]"),
     );
     let gw = start(&config(dir.path(), &with)).await;
-    assert_eq!(echo(&gw).await, "echo:{}");
+    assert_eq!(echo(&gw, "corp").await, "echo:{}");
     assert_eq!(health(&gw, "corp").0, HealthState::Up);
 
     // Without it, the upstream never opens: it is down, and says why.
@@ -166,7 +167,7 @@ async fn connect_to_reaches_a_name_dns_does_not_know_and_never_the_metadata_addr
 
     let table = format!("[server.tls]\nca = [{ca:?}]\nconnect_to = \"127.0.0.1\"");
     let gw = start(&config(dir.path(), &server("corp", &url, &table))).await;
-    assert_eq!(echo(&gw).await, "echo:{}");
+    assert_eq!(echo(&gw, "corp").await, "echo:{}");
 
     // The metadata address: `validate` refuses the config, and a gateway
     // started without validating it refuses to dial.
@@ -217,7 +218,7 @@ async fn insecure_skip_verify_is_warned_about_and_every_connection_audited() {
     );
     let snapshot = Snapshot::take(text.as_bytes(), &config);
     let gw = build_gateway(&config).await.unwrap();
-    assert_eq!(echo(&gw).await, "echo:{}");
+    assert_eq!(echo(&gw, "lax").await, "echo:{}");
 
     // A reload that changes how it is reached opens a new connection.
     let mut reloader = Reloader::new(&path, None, gw.clone(), config, snapshot);

@@ -3,6 +3,7 @@
 
 use mcpdef_audit::{
     read_all, verify, Attrs, Durability, Entry, Ledger, LedgerHandle, Record, GENESIS,
+    LEDGER_FORMAT,
 };
 use mcpdef_core::Decision;
 use std::collections::BTreeSet;
@@ -27,11 +28,13 @@ fn entry(agent: &str, n: u64) -> Entry {
     }
 }
 
-/// The chain on disk verifies, `seq` runs `0..count` with no gap, and each
-/// record a caller got back is exactly the line at its position.
+/// The chain on disk verifies, its first record says its format, and the
+/// `count` after it follow with no gap in `seq`; each record a caller got
+/// back is exactly the line at its position.
 fn assert_one_chain(path: &Path, returned: &[Record], count: u64) {
     let on_disk = read_all(path).unwrap();
-    assert_eq!(on_disk.len() as u64, count);
+    assert_eq!(on_disk.len() as u64, count + 1);
+    assert_eq!(on_disk[0].ledger_format, Some(LEDGER_FORMAT));
     for (i, rec) in on_disk.iter().enumerate() {
         assert_eq!(rec.seq, i as u64);
     }
@@ -40,7 +43,7 @@ fn assert_one_chain(path: &Path, returned: &[Record], count: u64) {
     }
     let report = verify(path).unwrap();
     assert!(report.ok(), "broken at {:?}", report.broken_at);
-    assert_eq!(report.records, count);
+    assert_eq!(report.records, count + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -61,9 +64,9 @@ async fn two_hundred_concurrent_appends_make_one_valid_chain() {
     }
 
     let seqs: BTreeSet<u64> = returned.iter().map(|r| r.seq).collect();
-    assert_eq!(seqs, (0..200).collect::<BTreeSet<_>>(), "one seq each");
+    assert_eq!(seqs, (1..=200).collect::<BTreeSet<_>>(), "one seq each");
     assert_one_chain(&path, &returned, 200);
-    assert_eq!(handle.next_seq(), 200);
+    assert_eq!(handle.next_seq(), 201);
     assert_eq!(handle.head(), verify(&path).unwrap().head);
 }
 
@@ -133,7 +136,7 @@ async fn abandoned_appends_leave_no_gap_or_torn_record() {
     let on_disk = read_all(&path).unwrap();
     // Every completed append is on disk; an aborted one may or may not be.
     assert!(on_disk.len() >= returned.len());
-    assert_one_chain(&path, &returned, on_disk.len() as u64);
+    assert_one_chain(&path, &returned, on_disk.len() as u64 - 1);
     assert_eq!(handle.next_seq(), on_disk.len() as u64);
     assert!(abandoned <= 200);
 }
@@ -151,23 +154,28 @@ fn the_chain_resumes_after_the_last_handle_is_gone() {
         .build()
         .unwrap();
 
-    let mut prev = GENESIS.to_string();
+    // After the record that says the ledger's format.
+    let mut prev = None;
     for n in 0..3 {
         let rec = runtime
             .block_on(handle.append(entry("agent:a", n)))
             .unwrap();
-        assert_eq!((rec.seq, rec.prev_hash.as_str()), (n, prev.as_str()));
-        prev = rec.hash;
+        assert_eq!(rec.seq, n + 1);
+        if let Some(prev) = &prev {
+            assert_eq!(&rec.prev_hash, prev);
+        }
+        prev = Some(rec.hash);
     }
+    let prev = prev.unwrap();
     assert_eq!(handle.head(), prev);
     drop(handle);
 
     let reopened = LedgerHandle::new(Ledger::open(&path).unwrap());
-    assert_eq!((reopened.head(), reopened.next_seq()), (prev.clone(), 3));
+    assert_eq!((reopened.head(), reopened.next_seq()), (prev.clone(), 4));
     let rec = runtime
         .block_on(reopened.append(entry("agent:a", 3)))
         .unwrap();
-    assert_eq!((rec.seq, rec.prev_hash), (3, prev));
+    assert_eq!((rec.seq, rec.prev_hash), (4, prev));
     assert!(verify(&path).unwrap().ok());
 }
 
@@ -201,7 +209,7 @@ fn writers_with_files_of_their_own_make_one_chain() {
     assert_one_chain(&path, &returned, 8 * 40 + 80);
     // The long-lived writer knows where the chain is, too.
     let last = gateway.append(entry("gateway", 80)).unwrap();
-    assert_eq!(last.seq, 8 * 40 + 80);
+    assert_eq!(last.seq, 8 * 40 + 81);
     assert_one_chain(&path, &[last], 8 * 40 + 81);
 }
 
@@ -222,15 +230,18 @@ fn an_attached_writer_goes_on_from_the_last_record() {
         "nothing read yet"
     );
     let rec = hook.append(entry("hook", 5)).unwrap();
-    assert_eq!(rec.seq, 5);
+    assert_eq!(rec.seq, 6);
     assert_eq!(rec.prev_hash, written[4].hash);
-    // An empty ledger, attached to, starts the chain.
+    // An empty ledger, attached to, starts the chain: with its format.
     let empty = dir.path().join("empty.log");
     let first = Ledger::attach(&empty, Durability::Os)
         .unwrap()
         .append(entry("hook", 0))
         .unwrap();
-    assert_eq!((first.seq, first.prev_hash.as_str()), (0, GENESIS));
+    let format = read_all(&empty).unwrap().remove(0);
+    assert_eq!((format.seq, format.prev_hash.as_str()), (0, GENESIS));
+    assert_eq!(format.ledger_format, Some(LEDGER_FORMAT));
+    assert_eq!((first.seq, first.prev_hash), (1, format.hash));
 }
 
 /// A last line with no newline, from a writer that stopped part way, is never
@@ -247,12 +258,12 @@ fn a_record_never_joins_a_line_that_has_no_newline() {
     // Read whole, as a reopened gateway does, and attached, as a hook does.
     let mut reopened = Ledger::open(&path).unwrap();
     let rec = reopened.append(entry("a", 1)).unwrap();
-    assert_eq!(rec.seq, 1);
+    assert_eq!(rec.seq, 2);
     let hook = Ledger::attach(&path, Durability::Os)
         .unwrap()
         .append(entry("hook", 2))
         .unwrap();
-    assert_eq!(hook.seq, 2);
+    assert_eq!(hook.seq, 3);
     assert_one_chain(&path, &[rec, hook], 3);
 }
 
@@ -266,14 +277,34 @@ fn a_ledger_cut_short_under_a_writer_stays_broken() {
     for n in 0..3 {
         gateway.append(entry("a", n)).unwrap();
     }
+    // Cut to its first line, which says its format.
     let text = std::fs::read_to_string(&path).unwrap();
     let first_line = text.lines().next().unwrap().to_string() + "\n";
     std::fs::write(&path, first_line).unwrap();
     let rec = gateway.append(entry("a", 3)).unwrap();
-    assert_eq!(rec.seq, 3, "the chain this writer holds");
+    assert_eq!(rec.seq, 4, "the chain this writer holds");
     // Its `seq`: the record that does not follow the one before it.
     let report = verify(&path).unwrap();
-    assert_eq!(report.broken_at, Some(3));
+    assert_eq!(report.broken_at, Some(4));
+}
+
+/// A ledger cut to nothing under a running writer is not begun again: the
+/// writer goes on from its own head, with no record that says a format in
+/// the middle of its chain, and a check finds the cut.
+#[test]
+fn a_ledger_cut_to_nothing_under_a_writer_is_not_begun_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.log");
+    let mut gateway = Ledger::open(&path).unwrap();
+    for n in 0..2 {
+        gateway.append(entry("a", n)).unwrap();
+    }
+    std::fs::write(&path, "").unwrap();
+    let rec = gateway.append(entry("a", 2)).unwrap();
+    assert_eq!(rec.seq, 3, "the chain this writer holds");
+    let on_disk = read_all(&path).unwrap();
+    assert_eq!(on_disk, [rec]);
+    assert_eq!(verify(&path).unwrap().broken_at, Some(3));
 }
 
 /// A ledger opened while another writer is halfway through a line waits for
@@ -289,9 +320,10 @@ fn a_ledger_opened_mid_line_waits_for_the_line() {
         first.append(entry("a", n)).unwrap();
     }
     drop(first);
-    // The third line, written again under a writer's lock, in two halves.
+    // The last line, the third record's, written again under a writer's
+    // lock, in two halves.
     let text = std::fs::read_to_string(&path).unwrap();
-    let third = text.lines().nth(2).unwrap().to_string() + "\n";
+    let third = text.lines().nth(3).unwrap().to_string() + "\n";
     std::fs::write(&path, &text[..text.len() - third.len()]).unwrap();
     let file = std::fs::OpenOptions::new()
         .append(true)
@@ -312,6 +344,6 @@ fn a_ledger_opened_mid_line_waits_for_the_line() {
     drop(writing);
 
     let opened = opening.join().unwrap().unwrap();
-    assert_eq!(opened.next_seq(), 3);
-    assert_eq!(opened.head(), read_all(&path).unwrap()[2].hash);
+    assert_eq!(opened.next_seq(), 4);
+    assert_eq!(opened.head(), read_all(&path).unwrap()[3].hash);
 }

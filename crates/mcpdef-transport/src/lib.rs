@@ -35,8 +35,8 @@ pub use self::cert::{
 };
 pub use self::egress::{check_connect_to, check_socket_ip, EgressPolicy};
 pub use self::http::{
-    fetch_dated, fetch_text, get_bearer, post_form, post_json, Dated, HttpClient, HttpKind,
-    ParamHeaders, Posted, Replied, RequestAuth,
+    fetch_dated, fetch_text, get_bearer, post_form, post_json, Binding, Dated, HttpClient,
+    HttpKind, ParamHeaders, Posted, Replied, RequestAuth,
 };
 pub use self::mux::{
     Acknowledged, Along, Asking, Asks, CallError, DownWatch, HandleOptions, Hearing, Listen,
@@ -180,6 +180,25 @@ pub enum TransportError {
     Credentials(String),
 }
 
+impl TransportError {
+    /// The HTTP status the server refused a request with, when that is what
+    /// went wrong: a `404` for a session it does not know, a `401`, or the
+    /// status of a POST or `GET` that carried no JSON-RPC answer.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            TransportError::SessionExpired => Some(404),
+            TransportError::Unauthorized(_) => Some(401),
+            // As the HTTP transport writes them: "… returned 400 Bad Request".
+            TransportError::Http(message) => message
+                .rsplit_once(" returned ")
+                .and_then(|(_, status)| status.get(..3))
+                .and_then(|code| code.parse().ok())
+                .filter(|code| (100..600).contains(code)),
+            _ => None,
+        }
+    }
+}
+
 /// Run `f` on tokio's blocking pool and wait for it, off the async workers:
 /// for reading a secret, which can take a command seconds. A panic in `f`
 /// resumes here. If the runtime shuts down first, this never returns.
@@ -209,6 +228,14 @@ pub trait Transport: Send {
     /// Release the peer (kill a child, drop a socket). Best-effort.
     async fn close(&mut self) -> Result<(), TransportError> {
         Ok(())
+    }
+
+    /// Whether the peer gave this connection a session of its own: `None`
+    /// for a transport with none to give, as a pipe or a sandbox has; over
+    /// Streamable HTTP, whether the server's answer to `initialize` named
+    /// one. A 2026-07-28 server names none.
+    fn session_given(&self) -> Option<bool> {
+        None
     }
 
     /// Whether each reply is produced by the [`send`](Transport::send) that
@@ -362,6 +389,14 @@ pub trait Exchange: Send + Sync {
     /// peer that sends none has nothing to answer, and ignores it.
     fn ask_with(&self, asks: crate::Asks) {
         let _ = asks;
+    }
+
+    /// End the session the peer gave this connection, as a client that no
+    /// longer needs it does. The status the peer answered with, or `None`,
+    /// with nothing sent, when there is no session to end, as on a peer that
+    /// gives none. Either way the connection has no session after.
+    async fn end_session(&self) -> Result<Option<u16>, TransportError> {
+        Ok(None)
     }
 }
 
@@ -552,6 +587,28 @@ impl Transport for Duplex {
 mod tests {
     use super::*;
     use mcpdef_core::Id;
+
+    #[test]
+    fn an_error_says_the_status_a_server_refused_with() {
+        let http = |message: &str| TransportError::Http(message.to_string()).status();
+        assert_eq!(
+            http("Streamable HTTP POST to http://h/mcp returned 400 Bad Request"),
+            Some(400)
+        );
+        assert_eq!(
+            http("GET http://h/returned returned 405 Method Not Allowed"),
+            Some(405)
+        );
+        assert_eq!(
+            http("legacy GET http://h/sse returned 503 Service Unavailable"),
+            Some(503)
+        );
+        assert_eq!(http("connect error: connection refused"), None);
+        assert_eq!(http("POST returned soon"), None);
+        assert_eq!(TransportError::SessionExpired.status(), Some(404));
+        assert_eq!(TransportError::Unauthorized("u".into()).status(), Some(401));
+        assert_eq!(TransportError::Closed.status(), None);
+    }
 
     #[tokio::test]
     async fn duplex_carries_messages_both_ways() {

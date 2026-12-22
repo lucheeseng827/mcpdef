@@ -246,7 +246,13 @@ pub fn refresh_crl(paths: &Paths, now: SystemTime) -> Result<bool, String> {
     Ok(true)
 }
 
-/// What is revoked, and the number of the last CRL written: `revoked.json`.
+/// The format of the `revoked.json` this release writes, and the newest it
+/// reads. The list says it as its `format`, first; one that says none, as
+/// 0.6.0's and those before, is format 1.
+pub const REVOKED_FORMAT: u64 = 1;
+
+/// What is revoked, and the number of the last CRL written: `revoked.json`,
+/// after its format.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Revocations {
     /// The last CRL's number. Each is one more than the last.
@@ -271,13 +277,49 @@ impl Revocations {
         }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        serde_json::from_str(&text).map_err(|e| {
+        let broken = |e: serde_json::Error| {
             format!(
                 "{} does not read as what is revoked: {e}. Mend it, or remove it to start again \
                  from nothing revoked",
                 path.display()
             )
-        })
+        };
+        let list: serde_json::Value = serde_json::from_str(&text).map_err(broken)?;
+        // Its format first, whatever else it holds.
+        if let Some(format) = list.get("format") {
+            match format.as_u64() {
+                Some(n) if (1..=REVOKED_FORMAT).contains(&n) => {}
+                Some(n) if n > REVOKED_FORMAT => {
+                    return Err(format!(
+                        "{} is format {n}, and this MCPdef reads revocation lists up to format \
+                         {REVOKED_FORMAT}: a later release wrote it",
+                        path.display()
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "{}'s `format` is {format}, which is no format's number",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        // Then the list, read from its text into one that names its format
+        // too, so that a member named twice, `format` among them, is refused
+        // rather than taken at its last.
+        #[derive(Deserialize)]
+        struct Kept {
+            #[serde(default, rename = "format")]
+            _format: Option<serde::de::IgnoredAny>,
+            number: u64,
+            revoked: Vec<Revocation>,
+        }
+        let Kept {
+            _format,
+            number,
+            revoked,
+        } = serde_json::from_str(&text).map_err(broken)?;
+        Ok(Revocations { number, revoked })
     }
 }
 
@@ -302,7 +344,18 @@ fn write_crl(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let crl = ca.crl(&revoked, revocations.number, now)?;
-    let list = serde_json::to_string_pretty(revocations).map_err(|e| e.to_string())? + "\n";
+    // Its format first.
+    #[derive(Serialize)]
+    struct Written<'a> {
+        format: u64,
+        #[serde(flatten)]
+        list: &'a Revocations,
+    }
+    let written = Written {
+        format: REVOKED_FORMAT,
+        list: revocations,
+    };
+    let list = serde_json::to_string_pretty(&written).map_err(|e| e.to_string())? + "\n";
     make_dir(paths.dir())?;
     for (path, contents) in [(paths.revoked(), list), (paths.crl(), crl)] {
         let tmp = stage(&path, contents.as_bytes(), false)
@@ -498,6 +551,88 @@ mod tests {
         assert_eq!(list.revoked.len(), 1);
         // The first issue's CRL, then one for each revoke.
         assert_eq!(list.number, 3);
+    }
+
+    /// The list says its format first. One that says none, as 0.6.0 wrote
+    /// it, is format 1; one a later release wrote is refused by its format,
+    /// by what reads it and so by what would write it, and is left as it is.
+    #[test]
+    fn the_revoked_list_says_its_format_and_a_newer_one_is_refused() {
+        let d = dirs();
+        let issued = issue(&d.paths, &names(), &bot(), DAY, &d.out, at(NOW)).unwrap();
+        let serial = parse_serial(&issued.serial).unwrap();
+        revoke(&d.paths, &serial, at(NOW + 60)).unwrap();
+        let path = d.paths.revoked();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("{\n  \"format\": 1,\n"), "{text}");
+
+        let older = text.replace("  \"format\": 1,\n", "");
+        assert_ne!(older, text);
+        std::fs::write(&path, &older).unwrap();
+        let list = Revocations::read(&d.paths).unwrap();
+        assert_eq!((list.number, list.revoked.len()), (2, 1));
+
+        let newer = text.replace("\"format\": 1,", "\"format\": 2,\n  \"held\": {},");
+        std::fs::write(&path, &newer).unwrap();
+        let said = format!(
+            "{} is format 2, and this MCPdef reads revocation lists up to format 1: a later \
+             release wrote it",
+            path.display()
+        );
+        assert_eq!(Revocations::read(&d.paths).unwrap_err(), said);
+        assert_eq!(revoke(&d.paths, &serial, at(NOW + 120)).unwrap_err(), said);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        for bad in ["0", "\"1\"", "1.5", "null"] {
+            let none = text.replace("\"format\": 1,", &format!("\"format\": {bad},"));
+            std::fs::write(&path, &none).unwrap();
+            let err = Revocations::read(&d.paths).unwrap_err();
+            assert!(err.ends_with("which is no format's number"), "{bad}: {err}");
+        }
+        // A member named twice is refused, not taken at its last: a list
+        // that would revoke less.
+        let twice = text
+            .trim_end()
+            .strip_suffix('}')
+            .unwrap()
+            .trim_end()
+            .to_string()
+            + ",\n  \"revoked\": []\n}\n";
+        std::fs::write(&path, &twice).unwrap();
+        let err = Revocations::read(&d.paths).unwrap_err();
+        assert!(err.contains("duplicate field `revoked`"), "{err}");
+        // `format` too, whose last would say this release's.
+        let format_twice = text.replace("\"format\": 1,", "\"format\": 2,\n  \"format\": 1,");
+        std::fs::write(&path, &format_twice).unwrap();
+        let err = Revocations::read(&d.paths).unwrap_err();
+        assert!(err.contains("duplicate field `format`"), "{err}");
+    }
+
+    /// The list a 0.6.0 node kept, which says no format, is format 1: what
+    /// it revokes stays revoked as more is, and the list is written again in
+    /// this release's format. `revoked.json` is what the `mcpdef-oss-v0.6.0`
+    /// build's `mcpdef tls revoke` left.
+    #[test]
+    fn the_list_0_6_0_kept_is_read_and_kept() {
+        let d = dirs();
+        let issued = issue(&d.paths, &names(), &bot(), DAY, &d.out, at(NOW)).unwrap();
+        let kept = include_str!("../../tests/fixtures/0.6.0/revoked.json");
+        std::fs::write(d.paths.revoked(), kept).unwrap();
+        let list = Revocations::read(&d.paths).unwrap();
+        assert_eq!(list.number, 2);
+        let old = "28327A05C25FB0956C8DEF50E24FC023";
+        assert_eq!(list.revoked[0].serial, old);
+
+        revoke(
+            &d.paths,
+            &parse_serial(&issued.serial).unwrap(),
+            at(NOW + 60),
+        )
+        .unwrap();
+        let list = Revocations::read(&d.paths).unwrap();
+        assert_eq!((list.number, list.revoked.len()), (3, 2));
+        assert_eq!(list.revoked[0].serial, old);
+        let written = std::fs::read_to_string(d.paths.revoked()).unwrap();
+        assert!(written.starts_with("{\n  \"format\": 1,\n"), "{written}");
     }
 
     /// A CA made anew gets a CRL of its own: until then, the CRL a gateway

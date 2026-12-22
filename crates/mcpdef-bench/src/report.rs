@@ -111,6 +111,15 @@ pub struct Scenarios {
     /// before the reply. Absent from reports made before it was measured.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_bearer_fsync: Vec<Allowed>,
+    /// The bearer call again, to a server set `isolation = "per-caller"`, so
+    /// that each call goes to its caller's own upstream instance, opened by the
+    /// warm-up. Absent from reports made before it was measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_bearer_per_caller: Vec<Allowed>,
+    /// The first call of each of a number of new callers to that per-caller
+    /// server, which opens the caller's instance before it is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_caller_first_call: Option<PerCallerFirstCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied: Vec<Denied>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -163,6 +172,22 @@ impl Allowed {
             gateway,
         }
     }
+}
+
+/// The first call of each new caller to a per-caller server, one caller after
+/// another: the instance it opens (for an HTTP server, a session: its
+/// `initialize` and `tools/list`) and then the call itself. Set against
+/// `allowed_bearer_per_caller`'s calls, which find their instance open.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerCallerFirstCall {
+    /// How many callers made a first call.
+    pub callers: usize,
+    pub first_call: Summary,
+    /// Why the gateway's ledger does not show an instance opened for each
+    /// caller, when it does not: the calls above may then have been measured
+    /// on the shared path, and the run fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_isolated: Option<String>,
 }
 
 /// A call the allowlist refuses. No upstream is involved, so its cost is the
@@ -285,6 +310,7 @@ impl Report {
             ("allowed", &sc.allowed),
             ("allowed-bearer", &sc.allowed_bearer),
             ("allowed-bearer-fsync", &sc.allowed_bearer_fsync),
+            ("allowed-bearer-per-caller", &sc.allowed_bearer_per_caller),
         ] {
             for a in rows {
                 let c = a.concurrency;
@@ -305,6 +331,15 @@ impl Report {
                 &w.instantiate,
                 requests,
             );
+        }
+        if let Some(f) = &sc.per_caller_first_call {
+            count_calls(
+                &mut out,
+                "per-caller first calls".into(),
+                &f.first_call,
+                f.callers,
+            );
+            out.extend(f.not_isolated.clone());
         }
         // These run for a time rather than a number of calls: none may fail.
         for n in &sc.slow_neighbour {
@@ -364,6 +399,27 @@ impl Report {
                 &mut s,
                 "allowed-bearer-fsync — the same, with each audit record fsynced before the reply",
                 &sc.allowed_bearer_fsync,
+            );
+        }
+        if !sc.allowed_bearer_per_caller.is_empty() {
+            allowed_table(
+                &mut s,
+                "allowed-bearer-per-caller — the bearer call, to the caller's own instance of a per-caller server",
+                &sc.allowed_bearer_per_caller,
+            );
+        }
+        if let Some(f) = &sc.per_caller_first_call {
+            let _ = writeln!(
+                s,
+                "\n### per-caller first call — a new caller's first call, which opens its instance\n\n\
+                 | callers | p50 | p90 | max | errors |\n\
+                 |---|---|---|---|---|\n\
+                 | {} | {} | {} | {} | {} |",
+                f.callers,
+                fmt_us(f.first_call.p50_us),
+                fmt_us(f.first_call.p90_us),
+                fmt_us(f.first_call.max_us),
+                f.first_call.errors,
             );
         }
 
@@ -612,6 +668,59 @@ mod tests {
     }
 
     #[test]
+    fn per_caller_has_its_tables_and_a_failed_first_call_is_a_shortfall() {
+        let mut r: Report =
+            serde_json::from_str(include_str!("../baselines/serialized.json")).unwrap();
+        let summary = |n, p50_us, p99_us| Summary {
+            n,
+            p50_us,
+            p90_us: p99_us,
+            p99_us,
+            max_us: p99_us,
+            ..Summary::default()
+        };
+        let requests = r.params.requests;
+        r.scenarios = Scenarios {
+            allowed_bearer_per_caller: vec![Allowed::new(
+                1,
+                summary(requests, 80, 200),
+                summary(requests, 300, 950),
+            )],
+            per_caller_first_call: Some(PerCallerFirstCall {
+                callers: 32,
+                first_call: summary(32, 1_500, 4_000),
+                not_isolated: None,
+            }),
+            ..Scenarios::default()
+        };
+        let md = r.render();
+        assert!(md.contains("### allowed-bearer-per-caller — "), "{md}");
+        assert!(md.contains("| +220 µs | +750 µs |"), "{md}");
+        assert!(
+            md.contains("| 32 | 1.50 ms | 4.00 ms | 4.00 ms | 0 |"),
+            "{md}"
+        );
+        assert!(r.shortfalls().is_empty(), "{:?}", r.shortfalls());
+
+        r.scenarios.per_caller_first_call = Some(PerCallerFirstCall {
+            callers: 32,
+            first_call: Summary {
+                errors: 1,
+                ..summary(31, 1_500, 4_000)
+            },
+            not_isolated: Some("one instance served them all".into()),
+        });
+        let shortfalls = r.shortfalls();
+        assert_eq!(
+            shortfalls,
+            [
+                "per-caller first calls: 31 of 32 calls came back as expected",
+                "one instance served them all"
+            ]
+        );
+    }
+
+    #[test]
     fn a_zero_denominator_is_not_a_panic() {
         assert_eq!(ratio(5, 0), 0.0);
     }
@@ -774,6 +883,18 @@ mod tests {
             include_str!("../baselines/0.5.0-beside-0.6.0-long-static-musl-1.json"),
             include_str!("../baselines/0.5.0-beside-0.6.0-long-static-musl-2.json"),
             include_str!("../baselines/0.5.0-beside-0.6.0-long-static-musl-3.json"),
+            include_str!("../baselines/0.7.0-long-glibc-1.json"),
+            include_str!("../baselines/0.7.0-long-glibc-2.json"),
+            include_str!("../baselines/0.7.0-long-glibc-3.json"),
+            include_str!("../baselines/0.7.0-long-static-musl-1.json"),
+            include_str!("../baselines/0.7.0-long-static-musl-2.json"),
+            include_str!("../baselines/0.7.0-long-static-musl-3.json"),
+            include_str!("../baselines/0.6.0-beside-0.7.0-long-glibc-1.json"),
+            include_str!("../baselines/0.6.0-beside-0.7.0-long-glibc-2.json"),
+            include_str!("../baselines/0.6.0-beside-0.7.0-long-glibc-3.json"),
+            include_str!("../baselines/0.6.0-beside-0.7.0-long-static-musl-1.json"),
+            include_str!("../baselines/0.6.0-beside-0.7.0-long-static-musl-2.json"),
+            include_str!("../baselines/0.6.0-beside-0.7.0-long-static-musl-3.json"),
         ] {
             let run: Report = serde_json::from_str(text).unwrap();
             assert_eq!(run.shortfalls(), Vec::<String>::new(), "{:?}", run.note);

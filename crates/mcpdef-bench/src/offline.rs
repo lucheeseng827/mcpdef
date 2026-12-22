@@ -124,7 +124,7 @@ pub async fn check(mcpdef: &Path, mock: &Path, max: Duration) -> Result<Vec<Stri
     );
     // The connections the gateway before had are gone with it.
     let client = crate::load::client(max)?;
-    let session = first_call::first_tool_call(&client, &url).await?;
+    let called = first_call::first_tool_call(&client, &url).await?;
     done.push(format!(
         "`mcpdef bundle apply` of revision 1, then `mcpdef up --bundle-trust`: ready at \
          `bundle r1`, and a new session's call to {TOOL} answered"
@@ -151,8 +151,8 @@ pub async fn check(mcpdef: &Path, mock: &Path, max: Duration) -> Result<Vec<Stri
     done.push(format!(
         "revision 2's `deny = [\"{TOOL}\"]`, in `mcpdef.toml` now, and a `SIGHUP`: {reloaded}"
     ));
-    let session = session.as_deref();
-    still_refused(&client, &url, session, 4, "after the reload").await?;
+    let (session, tool) = (called.session.as_deref(), called.tool.as_str());
+    still_refused(&client, &url, session, tool, 4, "after the reload").await?;
     done.push(format!(
         "in the session already open, {TOOL} is no longer listed, and a call to it is refused"
     ));
@@ -169,6 +169,7 @@ pub async fn check(mcpdef: &Path, mock: &Path, max: Duration) -> Result<Vec<Stri
         &client,
         &url,
         session,
+        tool,
         6,
         "once the config was written by hand",
     )
@@ -189,6 +190,7 @@ pub async fn check(mcpdef: &Path, mock: &Path, max: Duration) -> Result<Vec<Stri
         &client,
         &url,
         session,
+        tool,
         8,
         "once revision 1's bundle was put back",
     )
@@ -369,12 +371,13 @@ async fn hang_up(setup: &Setup, up: &mut Up, max: Duration) -> Result<String> {
     Ok(said.trim().trim_start_matches("mcpdef: ").to_string())
 }
 
-/// In `session`, `TOOL` is not listed, and a call to it is refused: requests
-/// `id` and `id + 1`.
+/// In `session`, `TOOL` is not listed, and a call to `tool`, the name it was
+/// listed by, is refused: requests `id` and `id + 1`.
 async fn still_refused(
     client: &reqwest::Client,
     url: &str,
     session: Option<&str>,
+    tool: &str,
     id: u64,
     when: &str,
 ) -> Result<()> {
@@ -391,7 +394,7 @@ async fn still_refused(
         .and_then(Value::as_array)
         .with_context(|| format!("tools/list, {when}, was not answered: {listed:?}"))?;
     ensure!(
-        !tools.iter().any(|t| t["name"] == TOOL),
+        first_call::listed_as(tools).is_none(),
         "{when}, tools/list still lists {TOOL}: {listed:?}"
     );
     let (called, _) = first_call::post(
@@ -399,13 +402,13 @@ async fn still_refused(
         url,
         session,
         json!({ "jsonrpc": "2.0", "id": id + 1, "method": "tools/call", "params": {
-            "name": TOOL, "arguments": { "text": "mcpdef-bench" },
+            "name": tool, "arguments": { "text": "mcpdef-bench" },
         } }),
     )
     .await?;
     ensure!(
         refused(called.as_ref()),
-        "{when}, the call to {TOOL} was not refused: {called:?}"
+        "{when}, the call to {tool} was not refused: {called:?}"
     );
     Ok(())
 }

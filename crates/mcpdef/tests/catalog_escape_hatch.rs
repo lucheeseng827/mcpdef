@@ -208,10 +208,12 @@ async fn the_generic_tools_are_hidden_denied_and_never_dispatched() {
         "the audit chain must verify"
     );
     let content = std::fs::read_to_string(&audit_path).unwrap();
+    // After the record that says the ledger's format.
     let recs: Vec<Record> = content
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
+        .skip(1)
         .collect();
     assert_eq!(recs.len(), 3, "one allow and two denies");
     assert_eq!(recs[0].decision, "allow");

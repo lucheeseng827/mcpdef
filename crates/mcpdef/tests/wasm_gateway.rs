@@ -170,9 +170,11 @@ async fn a_trapping_call_is_a_tool_error_audited_as_upstream_error() {
             "{text}"
         );
     }
+    // After the record that says the ledger's format.
     let rules: Vec<(Option<String>, String)> = std::fs::read_to_string(&audit_path)
         .unwrap()
         .lines()
+        .skip(1)
         .map(|l| serde_json::from_str::<mcpdef_audit::Record>(l).unwrap())
         .map(|r| (r.rule, r.decision))
         .collect();

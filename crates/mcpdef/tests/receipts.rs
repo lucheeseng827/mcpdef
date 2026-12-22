@@ -22,7 +22,8 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// A ledger of two tool calls, one allowed and one refused, and a read that
-/// is not a tool call.
+/// is not a tool call: after the record that says its format, which is not
+/// one either.
 fn ledger(path: &Path) {
     let mut led = Ledger::open(path).unwrap();
     let call = |tool: &str, decision: Decision| Entry {
@@ -107,7 +108,7 @@ fn a_ledger_signed_as_receipts_verifies_with_the_published_key() {
     let stderr = text(&exported.stderr);
     assert!(exported.status.success(), "{stderr}");
     assert!(
-        stderr.contains("signed 2 receipt(s), for the tool calls among 3 record(s)"),
+        stderr.contains("signed 2 receipt(s), for the tool calls among 4 record(s)"),
         "{stderr}"
     );
     let receipts = std::fs::read_to_string(d.join("receipts.jsonl")).unwrap();
@@ -227,7 +228,7 @@ fn a_ledger_whose_chain_is_broken_is_not_signed() {
     );
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("broken at seq 2"),
+        text(&out.stderr).contains("broken at seq 3"),
         "{}",
         text(&out.stderr)
     );
@@ -286,14 +287,14 @@ fn a_ledger_that_does_not_match_its_seal_is_not_signed() {
             ],
         )
     };
-    let matching = sealed("3");
+    let matching = sealed("4");
     assert!(matching.status.success(), "{}", text(&matching.stderr));
     assert_eq!(text(&matching.stdout).lines().count(), 2);
-    let longer = sealed("4");
+    let longer = sealed("5");
     assert!(!longer.status.success());
     assert!(longer.stdout.is_empty(), "{}", text(&longer.stdout));
     assert!(
-        text(&longer.stderr).contains("the seal 4"),
+        text(&longer.stderr).contains("the seal 5"),
         "{}",
         text(&longer.stderr)
     );

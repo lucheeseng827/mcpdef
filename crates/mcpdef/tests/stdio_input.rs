@@ -52,7 +52,7 @@ impl Setup {
         std::fs::write(
             &path,
             format!(
-                "[gateway]\naudit = {audit:?}\n{gateway}\n\n[[server]]\nid = \"old\"\n\
+                "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n[[server]]\nid = \"old\"\n\
                  transport = \"stdio\"\ncommand = [{MOCK:?}, \"--asks\"]\n"
             ),
         )
@@ -169,6 +169,17 @@ impl Client {
         reply
     }
 
+    /// Call `tool` with no arguments, and return its text: its reply is the
+    /// next line but word that the tools changed.
+    async fn text_of(&mut self, tool: &str) -> String {
+        let call = self
+            .send(method::TOOLS_CALL, json!({ "name": tool, "arguments": {} }))
+            .await;
+        let reply = self.next_but_word().await;
+        assert_eq!(reply.id, Some(call), "{reply:?}");
+        text(&reply).to_string()
+    }
+
     /// Answer `asked`, a request the gateway sent, with `result`.
     async fn answer(&mut self, asked: &Message, result: Value) {
         self.write(Message::result(asked.id.clone().unwrap(), result))
@@ -221,14 +232,15 @@ fn records(path: &Path) -> Vec<Outcome> {
 }
 
 /// A 2025-11-25 server is told it may ask the client for what
-/// `[gateway] input_capabilities` names, and for nothing by default.
+/// `[gateway] input_capabilities` names, and for nothing by default; and
+/// that the roots may change, since word that they did is passed on.
 #[tokio::test]
 async fn a_server_is_told_what_the_client_may_be_asked_for() {
     for (gateway, told) in [
         ("", json!({})),
         (
             "input_capabilities = [\"elicitation\", \"sampling\", \"roots\"]",
-            json!({ "elicitation": {}, "sampling": {}, "roots": {} }),
+            json!({ "elicitation": {}, "sampling": {}, "roots": { "listChanged": true } }),
         ),
     ] {
         let s = Setup::new(gateway).await;
@@ -271,7 +283,8 @@ async fn an_elicitation_reaches_a_stdio_client_that_declared_it() {
             outcome("tools/call", "allow", None),
         ]
     );
-    let all = read_all(s.audit()).unwrap();
+    // After the record that says the ledger's format.
+    let all = read_all(s.audit()).unwrap().split_off(1);
     assert_eq!(all[0].agent, all[1].agent, "both are the client's");
     assert_eq!(all[0].server, "old");
 }
@@ -639,7 +652,7 @@ async fn a_reload_changes_what_is_relayed() {
         std::fs::write(
             &path,
             format!(
-                "[gateway]\naudit = {audit:?}\n{gateway}\n\n{}",
+                "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n{}",
                 servers.concat()
             ),
         )
@@ -695,7 +708,7 @@ async fn a_request_a_server_sends_as_it_opens_is_answered() {
     std::fs::write(
         &path,
         format!(
-            "[gateway]\naudit = {audit:?}\nupstream_timeout_ms = 5000\n\
+            "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\nupstream_timeout_ms = 5000\n\
              input_capabilities = [\"roots\"]\n\n[[server]]\nid = \"rooting\"\n\
              transport = \"stdio\"\ncommand = [{MOCK:?}, \"--roots-on-initialized\"]\n"
         ),
@@ -748,7 +761,7 @@ async fn a_server_opened_while_a_client_is_served_asks_it_as_it_opens() {
         std::fs::write(
             &path,
             format!(
-                "[gateway]\naudit = {audit:?}\ninput_capabilities = [\"roots\"]\n\n\
+                "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\ninput_capabilities = [\"roots\"]\n\n\
                  [[server]]\nid = \"old\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}, \
                  \"--asks\"]\n\n{servers}"
             ),
@@ -794,6 +807,171 @@ async fn a_server_opened_while_a_client_is_served_asks_it_as_it_opens() {
     assert_eq!(text(&reply), format!("rooted: {roots}"));
 }
 
+/// A gateway, its config and ledger in `dir`, in front of a 2025-11-25
+/// server that asks its client for its roots as it opens, and again each
+/// time it is told they changed, and can add a tool to its list; and a
+/// 2026-07-28 server that says which notifications it was sent.
+async fn rooted_gateway(dir: &Path, gateway: &str) -> Gateway {
+    let path = dir.join("mcpdef.toml");
+    let audit = dir.join("audit.log");
+    std::fs::write(
+        &path,
+        format!(
+            "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n[[server]]\nid = \"rooting\"\n\
+             transport = \"stdio\"\ncommand = [{MOCK:?}, \"--roots-on-initialized\", \"--grows\"]\n\n\
+             [[server]]\nid = \"modern\"\ntransport = \"stdio\"\nspec = \"2026-07-28\"\n\
+             command = [{MOCK:?}, \"--modern\", \"--heard\"]\n"
+        ),
+    )
+    .unwrap();
+    build_gateway(&Config::load(&path).unwrap()).await.unwrap()
+}
+
+/// A 2025-11-25 server refused the roots it asked for as it opened, when no
+/// client could be asked, is told they changed once a client that can
+/// answer for them says it is initialized, and asks again; and again each
+/// time that client says they changed, its tools listed again meanwhile or
+/// not. A 2026-07-28 server is told nothing: it asks in the call that needs
+/// them.
+#[tokio::test]
+async fn a_clients_roots_reach_a_server_as_they_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = rooted_gateway(dir.path(), "input_capabilities = [\"roots\"]").await;
+    let declared = json!({ "roots": { "listChanged": true } });
+    let mut client = Client::opened(&gw, declared, true).await;
+    for (turn, uri) in ["file:///work", "file:///play"].into_iter().enumerate() {
+        if turn > 0 {
+            // Its tools listed again first: the connection is kept by a copy
+            // with the new list, which is told all the same.
+            let call = client
+                .send(
+                    method::TOOLS_CALL,
+                    json!({ "name": "add_tool", "arguments": { "name": "more" } }),
+                )
+                .await;
+            let (mut answered, mut relisted) = (false, false);
+            while !(answered && relisted) {
+                let next = client.next().await;
+                answered |= next.id.as_ref() == Some(&call);
+                relisted |= next.method() == Some(method::TOOLS_LIST_CHANGED);
+            }
+            client
+                .write(Message::notification(method::ROOTS_LIST_CHANGED, None))
+                .await;
+        }
+        let asked = client.next_but_word().await;
+        assert_eq!(asked.method(), Some(method::ROOTS_LIST), "{asked:?}");
+        let roots = json!({ "roots": [{ "uri": uri }] });
+        client.answer(&asked, roots.clone()).await;
+        assert_eq!(client.text_of("rooted").await, format!("rooted: {roots}"));
+        // Sent after anything it was told, over the same pipe.
+        assert_eq!(client.text_of("heard_v2").await, "heard: []");
+    }
+}
+
+/// Nothing is said of the roots where they cannot be asked for: by a client
+/// that did not declare it can answer for them, or while `[gateway]
+/// input_capabilities` does not name them. Each server is told nothing, and
+/// asks no more than it did as it opened.
+#[tokio::test]
+async fn where_the_roots_cannot_be_asked_for_no_server_is_told_they_changed() {
+    let no_client = "MCPdef does not relay `roots/list` to its client: it came for no call \
+                     whose 2026-07-28 client can be asked, and no 2025-11-25 client is served \
+                     on stdio";
+    let not_named = "MCPdef does not relay `roots/list` to its client: `[gateway] \
+                     input_capabilities` does not name `roots`";
+    for (gateway, declared, refused) in [
+        ("input_capabilities = [\"roots\"]", json!({}), no_client),
+        ("", json!({ "roots": { "listChanged": true } }), not_named),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = rooted_gateway(dir.path(), gateway).await;
+        let mut client = Client::opened(&gw, declared, true).await;
+        client
+            .write(Message::notification(method::ROOTS_LIST_CHANGED, None))
+            .await;
+        let refusal = json!({ "code": -32601, "message": refused });
+        assert_eq!(
+            client.text_of("rooted").await,
+            format!("rooted: {refusal}"),
+            "{gateway}"
+        );
+        assert_eq!(
+            records(&dir.path().join("audit.log")),
+            [
+                outcome("roots/list", "deny", Some("input-required")),
+                outcome("tools/call", "allow", None),
+            ],
+            "{gateway}"
+        );
+    }
+}
+
+/// A server open before a reload named `roots` was told nothing of them at
+/// `initialize`, and is not told they changed. One the reload opens was told
+/// they change: refused them as it opened, since the reload's gate is in
+/// force only once what it opens has opened, it is told to ask again once
+/// the reload is done, and again each time they change.
+#[tokio::test]
+async fn a_server_told_nothing_of_the_roots_is_not_told_they_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcpdef.toml");
+    let audit = dir.path().join("audit.log");
+    let write = |gateway: &str, servers: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n[[server]]\nid = \"old\"\n\
+                 transport = \"stdio\"\ncommand = [{MOCK:?}, \"--roots-on-initialized\"]\n\n\
+                 {servers}"
+            ),
+        )
+        .unwrap();
+    };
+    write("", "");
+    let (config, read) = Config::load_text(&path).unwrap();
+    let snapshot = Snapshot::take(read.as_bytes(), &config);
+    let gw = build_gateway(&config).await.unwrap();
+    let mut reloader = Reloader::new(&path, None, gw.clone(), config, snapshot);
+    let declared = json!({ "roots": { "listChanged": true } });
+    let mut client = Client::opened(&gw, declared, true).await;
+
+    write(
+        "input_capabilities = [\"roots\"]",
+        &format!(
+            "[[server]]\nid = \"new\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}, \
+             \"--roots-on-initialized\", \"--tool-prefix\", \"r_\"]\n"
+        ),
+    );
+    let outcome = tokio::time::timeout(PATIENCE, reloader.reload(Trigger::Signal))
+        .await
+        .expect("the reload ends");
+    assert!(
+        matches!(outcome, reload::Outcome::Applied(_)),
+        "{outcome:?}"
+    );
+    for (turn, uri) in ["file:///work", "file:///play"].into_iter().enumerate() {
+        if turn > 0 {
+            client
+                .write(Message::notification(method::ROOTS_LIST_CHANGED, None))
+                .await;
+        }
+        let asked = client.next_but_word().await;
+        assert_eq!(asked.method(), Some(method::ROOTS_LIST), "{asked:?}");
+        let roots = json!({ "roots": [{ "uri": uri }] });
+        client.answer(&asked, roots.clone()).await;
+        assert_eq!(client.text_of("r_rooted").await, format!("rooted: {roots}"));
+    }
+    // The one open before is sent nothing, and so asks nothing: what it was
+    // answered as it opened stands.
+    let refused = json!({
+        "code": -32601,
+        "message": "MCPdef does not relay `roots/list` to its client: `[gateway] \
+                    input_capabilities` does not name `roots`",
+    });
+    assert_eq!(client.text_of("rooted").await, format!("rooted: {refused}"));
+}
+
 /// A 2025-11-25 Streamable HTTP server whose `tools/list` answer, as it
 /// opens, asks its client for its roots and waits for the answer. It keeps
 /// the `initialize` it was sent and the answer it got.
@@ -802,6 +980,10 @@ struct Rooting {
     initialize: Mutex<Option<Value>>,
     answer: Mutex<Option<oneshot::Sender<Message>>>,
     answered: Mutex<Option<Message>>,
+    /// The methods of the notifications it was sent, in order.
+    heard: Mutex<Vec<String>>,
+    /// Told each time it hears one.
+    hearing: tokio::sync::Notify,
 }
 
 async fn rooting(State(s): State<Arc<Rooting>>, body: String) -> Response {
@@ -813,6 +995,11 @@ async fn rooting(State(s): State<Arc<Rooting>>, body: String) -> Response {
         return StatusCode::ACCEPTED.into_response();
     }
     let Some(id) = msg.id.clone() else {
+        s.heard
+            .lock()
+            .unwrap()
+            .extend(msg.method().map(str::to_string));
+        s.hearing.notify_waiters();
         return StatusCode::ACCEPTED.into_response();
     };
     if msg.method() == Some(method::INITIALIZE) {
@@ -905,6 +1092,62 @@ async fn over_http_a_request_a_server_sends_as_it_opens_is_answered_by_the_gatew
     );
 }
 
+/// Over Streamable HTTP too, a 2025-11-25 server is told its client's roots
+/// changed once a client that can answer for them says it is initialized:
+/// the roots it asked for as it opened were refused.
+#[tokio::test]
+async fn over_http_a_server_is_told_the_roots_changed() {
+    mcpdef_transport::install_crypto_provider();
+    let state = Arc::new(Rooting::default());
+    let app = Router::new()
+        .route("/mcp", post(rooting))
+        .with_state(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::parse(
+        "[gateway]\n[[server]]\nid = \"remote\"\ntransport = \"stdio\"\ncommand = [\"unused\"]\n",
+    )
+    .unwrap();
+    let audit = Ledger::open(dir.path().join("audit.log")).unwrap();
+    let mut gw = Gateway::new(cfg.to_policy(), audit, "agent:test").with_input(
+        json!({ "roots": { "listChanged": true } }),
+        Duration::from_secs(60),
+    );
+    let options = UpstreamOptions {
+        spec: SpecSetting::V20251125,
+        ..UpstreamOptions::default()
+    };
+    let transport = HttpClient::streamable(format!("http://{addr}/mcp")).unwrap();
+    tokio::time::timeout(
+        PATIENCE,
+        gw.add_upstream_with("remote", Box::new(transport), options),
+    )
+    .await
+    .expect("it opens")
+    .unwrap();
+    let _client = Client::opened(&gw, json!({ "roots": {} }), true).await;
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let hearing = state.hearing.notified();
+            tokio::pin!(hearing);
+            hearing.as_mut().enable();
+            if state.heard.lock().unwrap().len() > 1 {
+                break;
+            }
+            hearing.await;
+        }
+    })
+    .await
+    .expect("it is told in time");
+    assert_eq!(
+        *state.heard.lock().unwrap(),
+        [method::INITIALIZED, method::ROOTS_LIST_CHANGED]
+    );
+}
+
 /// A reload that names a capability and turns the scanner on changes both as
 /// one step: while the reload opens what it adds, a request is judged by the
 /// gate and the scanner before it, and once it is done, by both after it.
@@ -925,7 +1168,7 @@ async fn a_reload_changes_the_gate_and_the_scanner_together() {
         std::fs::write(
             &path,
             format!(
-                "[gateway]\naudit = {audit:?}\n{gateway}\n\n{}",
+                "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n{}",
                 servers.concat()
             ),
         )

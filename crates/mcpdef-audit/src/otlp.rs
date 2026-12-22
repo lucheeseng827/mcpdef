@@ -136,6 +136,9 @@ pub fn span(rec: &Record) -> Option<Value> {
     if let Some(hook) = &rec.hook {
         attributes.push(string("mcpdef.hook", hook));
     }
+    if let Some(instance) = &rec.instance {
+        attributes.push(string("mcpdef.instance", instance));
+    }
     if let Some(transforms) = &rec.transforms {
         attributes.push(strings("mcpdef.transforms", transforms));
     }
@@ -299,6 +302,7 @@ mod tests {
                 parent_id: Some(PARENT.into()),
                 tool_digest: Some(format!("sha256:{}", "ab".repeat(32))),
                 peer: Some("10.1.2.80:65123".into()),
+                instance: Some("3".into()),
                 ..Attrs::default()
             },
         )]);
@@ -341,11 +345,17 @@ mod tests {
             attr(&span, "mcpdef.decision").unwrap()["stringValue"],
             "allow"
         );
-        assert_eq!(attr(&span, "mcpdef.seq").unwrap()["intValue"], "0");
+        // After the record that says the ledger's format.
+        assert_eq!(attr(&span, "mcpdef.seq").unwrap()["intValue"], "1");
         assert!(attr(&span, "mcpdef.tool_digest").unwrap()["stringValue"]
             .as_str()
             .unwrap()
             .starts_with("sha256:"));
+        assert_eq!(
+            attr(&span, "mcpdef.instance").unwrap()["stringValue"],
+            "3",
+            "the per-caller instance that served it"
+        );
         assert!(attr(&span, "error.type").is_none());
     }
 
@@ -369,6 +379,10 @@ mod tests {
         );
         let text = span.to_string();
         assert!(!text.contains("not on the list"), "the reason is not kept");
+        assert!(
+            attr(&span, "mcpdef.instance").is_none(),
+            "no instance served it"
+        );
     }
 
     #[test]

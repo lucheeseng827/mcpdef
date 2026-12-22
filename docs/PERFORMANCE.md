@@ -40,6 +40,13 @@ type put 0.5.0's glibc build at the bar or over it in two runs of three
 [Where the time goes](#where-the-time-goes) says why the tail is hard to move from inside the
 gateway.
 
+**0.7.0 was measured beside 0.6.0 for that row alone**, since it changes a call's path in two
+places: each tool's name carries its server's prefix, and a call checks for an upstream of its
+caller's own. In four sessions on one VM on 1 December 2026, the two went over the bar, or did
+not, together. In the quietest, each met it in every run, 0.7.0's code at +391–498 µs with a
+token at p99 ([0.7.0's code beside 0.6.0](#070s-code-beside-060)). The table above and the
+bar's other rows were not measured again for 0.7.0.
+
 The bar's other four rows are met: refused calls and idle memory, above, and these two:
 
 - **The fsync mode.** With `[gateway] audit_fsync` on, an answer means its audit record is on
@@ -69,9 +76,9 @@ mcpdef` installs the release binary instead.
 - **Machine.** A 4-vCPU cloud VM under Firecracker: an Intel Xeon Processor @ 2.10 GHz,
   15.7 GiB of memory, Linux 6.18. The host is shared, so a busy neighbour can move the tail,
   by more than most changes to MCPdef move it ([Long runs](#long-runs)).
-- **Binaries.** Both builds are of 0.6.0's gateway, measured at its last change to a call's
-  path (`f8a2edf00`), before the release's version bump, and 0.5.0's (`872ff093e`) were
-  measured beside them. Each
+- **Binaries.** Both builds are of 0.6.0's gateway as of `f8a2edf00`, and 0.5.0's
+  (`872ff093e`) were measured beside them. One change to a call's path came after that commit,
+  before the release, and was measured on its own ([Long runs](#long-runs)). Each
   used Rust 1.99.0 and the workspace's release profile: `opt-level = "s"` with Wasmtime's
   largest crates at `"z"`, LTO, one codegen unit, stripped.
   - **glibc** (`x86_64-unknown-linux-gnu`) is what a build from a checkout of the source gives
@@ -328,7 +335,7 @@ bar. The rows MCPdef does not meet are listed as not met, not left out.
 
 | Path | Bar | glibc build | static musl build | Status |
 |---|---|---|---|---|
-| Allowed `tools/call`, cached keys, ledger record flushed without fsync | < 500 µs, over 30,000 calls | +211–255 µs | +202–240 µs | **Met** on both builds, in each long run. 0.6.0's code measures as 0.5.0's does, and on the day 0.5.0's long runs were committed, a VM of this type put its glibc build at the bar or over it in two runs of three: the margin is the host's as much as MCPdef's ([Long runs](#long-runs)) |
+| Allowed `tools/call`, cached keys, ledger record flushed without fsync | < 500 µs, over 30,000 calls | +211–255 µs | +202–240 µs | **Met** on both builds, in each of the 21 long runs measured for 0.6.0's release. 0.6.0's code measures as 0.5.0's does, and on the day 0.5.0's long runs were committed, a VM of this type put its glibc build at the bar or over it in two runs of three: the margin is the host's as much as MCPdef's ([Long runs](#long-runs)). On 1 December 2026, 0.7.0's code and 0.6.0 met it in each run of a quiet session, and both went over it in noisier ones ([0.7.0's code beside 0.6.0](#070s-code-beside-060)) |
 | The same, with an fsync per ledger record | < 3 ms | +0.73–0.91 ms | +0.82–1.00 ms | **Met** on this VM's disk |
 | Refused call | < 100 µs | −22 to +25 µs | −5 to +69 µs | **Met** |
 | Cold instantiation of a WASM component | < 1 ms | 39–50 µs | 55–63 µs | **Met** |
@@ -365,9 +372,9 @@ bar. The rows MCPdef does not meet are listed as not met, not left out.
   - The static column was measured before the build changes, on the VM 0.4.0's numbers came
     from, with the harness itself built static. The crates the sandbox runs in stay at
     `"z"`.
-  - The row was not measured again for 0.6. Its numbers are those of the gateway after
-    0.4.0's build changes: `mcpdef-sandbox` has not changed since, and Wasmtime only by a
-    patch release, 36.0.18 to 36.0.19.
+  - The row was not measured again for 0.6 or 0.7. Its numbers are those of the gateway
+    after 0.4.0's build changes: `mcpdef-sandbox` has not changed since, and Wasmtime only by
+    patch releases on its 36 line, 36.0.18 to 36.0.25.
 
 ## Long runs
 
@@ -413,6 +420,12 @@ p99.
   Xeon @ 2.30 GHz. At p99 the difference was 0–196 µs here, and 161–292 µs on the day 0.5.0's
   runs were committed. The two calls are timed one after the other, seconds apart, so the
   difference of their p99s carries the difference between those two stretches of the host.
+- **0.6.0 as tagged.** One change reached a call's path after `f8a2edf00`: an unset
+  `upstream_timeout_ms` became five minutes, which puts a timer on each call where there was
+  none. In a session of its own, glibc builds, six alternating long runs of each, the tagged
+  release added +261–341 µs with a token at p99 and `f8a2edf00` +237–319 µs; at the median,
+  +139–151 µs and +134–159 µs. Neither moved past the other's spread, and the row held in every
+  run. Those reports are not committed.
 - **How they were built.** Each version's code, with Rust 1.99.0 and the workspace's release
   profile, as the release builds it: the static build for `x86_64-unknown-linux-musl` with
   `musl-gcc`, on mimalloc. 0.6.0's harness measured both versions. Each long run took about
@@ -428,6 +441,112 @@ p99.
   +440–675 µs (static musl) and +495–529 µs (glibc) with a token. The builds before those
   changes measured +751–813 µs and +547–598 µs.
 
+### 0.7.0's code beside 0.6.0
+
+0.7.0 changes a call's path in two places. Each tool's name carries its server's prefix by
+default, which the gateway takes off before it routes the call. And a server may keep an
+upstream for each caller, which the gateway checks for on each call. Both were measured beside
+0.6.0 as tagged, on 1 December 2026, on a VM of the same type: 0.7.0's code as of
+`fbe673e22`, before its version bump, three long runs of each build beside 0.6.0's,
+alternating builds and versions. 0.7.0's harness drove both. It writes
+`tool_namespace = "prefix"`, so both gateways list and route the same names, and its server is
+shared, so each call takes the shared path.
+
+The last of four sessions within half an hour:
+
+| Added to a call, one client | 0.7.0's code, glibc | 0.7.0's code, static musl | 0.6.0, glibc | 0.6.0, static musl |
+|---|---|---|---|---|
+| allowed, p50 | +108–120 µs | +112–127 µs | +104–118 µs | +120–135 µs |
+| allowed, p99 | +198–272 µs | +223–246 µs | +199–221 µs | +207–313 µs |
+| allowed with a bearer token, p50 | +184–196 µs | +176–210 µs | +176–202 µs | +198–215 µs |
+| allowed with a bearer token, p99 | **+393–448 µs** | **+391–498 µs** | +369–437 µs | +401–460 µs |
+
+For scale, a direct call to the same upstream took 87–97 µs at the median and 174–222 µs at
+p99.
+
+- **The first row is met by 0.7.0's code on both builds, in each run of this session,** and by
+  0.6.0 beside it. The margin is thinner than in the session above: +498 µs at most.
+- **0.7.0's changes did not move the tail.** In each of the four sessions, the two versions
+  went over the bar, or did not, together. Their ranges overlapped in each row of each session
+  but two, the allowed call's p99 on glibc in the first and on static musl in the third, and in
+  both 0.7.0's code was the faster:
+  - in the first, every run of every build went over it with a token, at +580 to +2,562 µs;
+  - in the second, 7 runs of 12 did, all in its first two rounds;
+  - in the third, one run of three of each build did, at +504 to +565 µs;
+  - in the fourth, above, none did.
+- **The host moved it, by more than the time it was seen to take.** Around each run,
+  `/proc/stat` gave the share of the VM's time its host took (steal): 1.0–3.1 % in the second
+  session's first two rounds, and 0.4–1.0 % in each run after them, the third session's
+  included. Even in the quietest runs the host was slower than in the session above. In a
+  session of its own between the third and the fourth, glibc builds, three long runs each,
+  0.6.0's own harness drove 0.6.0 as its numbers above were measured, with tool names as
+  served: +195–221 µs with a token at the median, where the session above has +111–120 µs,
+  and direct calls of 87–93 µs, where it has 67–72 µs. One of its runs went over the bar, at
+  +622 µs.
+- **Prefixed tool names cost nothing measurable.** In that session, 0.7.0's harness drove the
+  same 0.6.0 build with prefixed names, at +180–209 µs with a token at the median, and 0.7.0's
+  code at +178–198 µs.
+- **The binary grew by 2 %:** from 15,080,952 to 15,414,696 bytes on glibc (+2.2 %), and from
+  15,342,576 to 15,666,224 on static musl (+2.1 %). The bench gate fails a binary that grows by
+  more than 10 %.
+- **Every run of the fourth session is committed:** `0.7.0-long-glibc-1.json` to `-3.json`,
+  `0.7.0-long-static-musl-1.json` to `-3.json`, `0.6.0-beside-0.7.0-long-glibc-1.json` to
+  `-3.json` and `0.6.0-beside-0.7.0-long-static-musl-1.json` to `-3.json`, in
+  `crates/mcpdef-bench/baselines/`. The other sessions' reports are not. Each report's
+  `mcpdef_version` reads 0.6.0, for 0.7.0's code too, since it was built before its version
+  bump, as 0.6.0's own long runs read 0.5.0. Their `commit` tells them apart: `fbe673e22` and
+  `8d5a8e9fc`.
+
+### A call to a per-caller server
+
+A server set `isolation = "per-caller"` gives each caller an upstream instance of its own,
+and a call goes to its caller's instance. Measured on 22 December 2026, on a 4-vCPU VM of
+the same kind (an Intel Xeon Processor @ 2.30 GHz), with Rust 1.97.0: 0.7.0's code as of
+`f235cb454`, three long runs of each build, alternating builds. Each run timed three calls one
+after another, all with the harness's `allowed-bearer-per-caller` scenario added:
+
+- the allowed call, with no token;
+- the allowed call with a token, to a shared server: the bar's first row;
+- the same call with a token, to a per-caller server, as one caller, whose instance the
+  warm-up opened. Its upstream is the same mock, giving each `initialize` a session, as a
+  per-caller HTTP server needs.
+
+| Added to a call, one client | glibc | static musl |
+|---|---|---|
+| allowed, p50 | +88–104 µs | +104–110 µs |
+| allowed, p99 | +150–213 µs | +118–175 µs |
+| allowed with a bearer token, shared server, p50 | +132–153 µs | +139–155 µs |
+| allowed with a bearer token, shared server, p99 | **+178–274 µs** | **+250–303 µs** |
+| allowed with a bearer token, per-caller server, p50 | +169–230 µs | +192–226 µs |
+| allowed with a bearer token, per-caller server, p99 | +267–549 µs | +252–578 µs |
+
+For scale, a direct call to the same upstream took 73–86 µs at the median and 135–260 µs at
+p99. The host took 0.07–0.29 % of the VM's time around each run (steal, from `/proc/stat`):
+a quiet session, quieter than any in [0.7.0's code beside 0.6.0](#070s-code-beside-060).
+
+- **A call to a per-caller server costs 43–83 µs more at the median than the same call to a
+  shared one,** measured as the gateway's median of each, in each run of each build: 255–311 µs
+  against 212–230 µs. It held in each of six runs in one quiet session, which points to the
+  path rather than the host, though one session cannot rule the host out. Where it goes has
+  not been looked into.
+- **Its tail is looser, and went over 500 µs in two runs of six:** +549 µs on glibc in the
+  second round, +578 µs on static musl in the first. The shared call, measured minutes apart
+  in the same runs, stayed at +303 µs or under. The bar's first row is the shared call, and it
+  held in every run. A per-caller call is not held to it, and in a session as quiet as this
+  one did not always meet it.
+- **A caller's first call opens its instance first,** and took 1.16–1.40 ms at the median,
+  1.32–1.57 ms at p90 and 2.62 ms at the most, over 32 new callers in each run. For an HTTP
+  server that is a session opened for the caller, and then the call. A stdio server's first call
+  starts a process, which was not measured.
+- **Each run checked the ledger, as the harness then did:** it recorded 33 upstream openings
+  for 33 callers, or the run would have failed. That check counted openings, and did not tie
+  each to its caller; the harness now does, and requires one under each caller. The runs here
+  were made before that, so they show 33 openings, not which caller each was for.
+- **Every run is committed:** `0.7.0-per-caller-long-glibc-1.json` to `-3.json` and
+  `0.7.0-per-caller-long-static-musl-1.json` to `-3.json`, in `crates/mcpdef-bench/baselines/`.
+  Each report's `mcpdef_version` reads 0.6.0, since 0.7.0's version is not yet bumped. The
+  0.7.0 builds' binaries were 15,462,560 bytes on glibc and 15,719,344 on static musl.
+
 ## What these numbers do not cover
 
 - **TLS.** The listener served plain HTTP on loopback. TLS adds a handshake on each new
@@ -440,6 +559,10 @@ p99.
 - **Other disks.** The fsync row belongs to this VM's disk. A laptop's NVMe drive, a network
   volume or a disk without a write cache will each give a different number.
 - **A call into a WASM server.** Making an instance is measured; running a call in one is not.
+- **A call to a per-caller stdio server, and many callers at once.** [A call to a per-caller
+  server](#a-call-to-a-per-caller-server) measured one caller's calls to an HTTP server, and
+  new callers' first calls to it, one after another. A stdio server's first call starts a
+  process, and many callers calling at once each to their own instance were not measured.
 - **A build from crates.io.** `cargo install mcpdef` builds with cargo's default release
   profile, not the workspace's.
 - **Other machines, and other hours.** Absolute numbers belong to the machine they were
@@ -548,7 +671,8 @@ The median run is the one whose added p99 for an allowed call with a token, with
 was the middle of the three.
 
 [Long runs](#long-runs)' runs are committed whole: 0.6.0's and 0.5.0's from the session above,
-and 0.5.0's from the day they were committed, as that section lists.
+0.5.0's from the day they were committed, and 0.7.0's code's with 0.6.0's beside them, as
+[0.7.0's code beside 0.6.0](#070s-code-beside-060) lists.
 [The first governed call](#the-first-governed-call)'s ten runs of each build are too:
 `first-call-static-musl.json` and `first-call-glibc.json`.
 

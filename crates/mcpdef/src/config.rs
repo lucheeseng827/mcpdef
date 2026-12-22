@@ -2,6 +2,7 @@
 //! The `mcpdef.toml` config model + structural validation, and the mapping from
 //! per-server `tools`/`deny` to the Phase-1 [`Policy`].
 
+use crate::gateway::{InstanceLimits, Isolation, DEFAULT_IDLE, DEFAULT_MAX_INSTANCES};
 use crate::tls::forwarded::Cidr;
 use anyhow::Context;
 use mcpdef_core::wire::{SpecSetting, WireMode};
@@ -17,6 +18,7 @@ use mcpdef_transport::{
     TlsSettings, TransportError,
 };
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -718,8 +720,8 @@ pub struct GatewayConfig {
     /// start, where it would be retried in the background. Off by default.
     #[serde(default)]
     pub strict: bool,
-    /// How `tools/list` names each tool: `off` (the default) as its server
-    /// names it, each name once, or `prefix` as `<prefix>__<name>`.
+    /// How `tools/list` names each tool: `prefix` (the default) as
+    /// `<prefix>__<name>`, or `off` as its server names it, each name once.
     #[serde(default)]
     pub tool_namespace: ToolNamespace,
     /// TLS on the MCP listener (`[gateway.tls]`): `off` (the default), a
@@ -1202,9 +1204,10 @@ pub enum ToolNamespace {
     /// As its server names it. A name two servers offer is listed once, from
     /// the first, and called there; a warning says so, an error under
     /// `strict`.
-    #[default]
     Off,
-    /// `<prefix>__<name>`, with each server's `prefix`, its id by default.
+    /// `<prefix>__<name>`, with each server's `prefix`, its id by default:
+    /// the name says which server a call goes to, whatever else is fronted.
+    #[default]
     Prefix,
 }
 
@@ -1602,14 +1605,21 @@ impl GatewayConfig {
     }
 
     /// What `input_capabilities` names, as a 2025-11-25 server is told it at
-    /// `initialize`: `{"elicitation": {}, …}`, each with nothing more. So an
-    /// elicitation is in a form, sampling uses no tools, and the roots are
-    /// not said to change.
+    /// `initialize`: `{"elicitation": {}, …}`. An elicitation is in a form,
+    /// and sampling uses no tools. The roots are said to change
+    /// (`listChanged`): a stdio client's word that they did is passed on, as
+    /// is word that they can be asked for once it is initialized
+    /// ([`crate::serve_stdio_on`]), or once a reload names them.
     pub fn input_capabilities(&self) -> serde_json::Value {
-        let named = self
-            .input_capabilities
-            .iter()
-            .map(|c| (c.as_str().to_string(), serde_json::json!({})));
+        let named = self.input_capabilities.iter().map(|c| {
+            let declared = match c {
+                InputCapability::Roots => serde_json::json!({ "listChanged": true }),
+                InputCapability::Elicitation | InputCapability::Sampling => {
+                    serde_json::json!({})
+                }
+            };
+            (c.as_str().to_string(), declared)
+        });
         serde_json::Value::Object(named.collect())
     }
 
@@ -2388,6 +2398,12 @@ pub(crate) fn a_secret(name: &str, value: &str) -> bool {
     named || mcpdef_inspect::secret_pattern(value).is_some()
 }
 
+/// Whether a tool's name may hold `c`, as MCP's tool names may: an ASCII
+/// letter, a digit, `_`, `-` or `.`.
+fn in_tool_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
 /// What [`Config::check`] found.
 #[derive(Debug, Default, PartialEq)]
 pub struct Checked {
@@ -2534,8 +2550,9 @@ pub struct ServerConfig {
     /// prompts.
     #[serde(default)]
     pub prompts: Option<Vec<String>>,
-    /// With `[gateway] tool_namespace = "prefix"`, what its tools' listed
-    /// names start with, before `__`. Unset means the server's id.
+    /// With `[gateway] tool_namespace = "prefix"`, the default, what its
+    /// tools' listed names start with, before `__`. Unset means the server's
+    /// id, with each character a tool name may not hold written as `_`.
     #[serde(default)]
     pub prefix: Option<String>,
     /// Filter mode (`mcpdef filter`): the path, at the proxy in front, under
@@ -2580,6 +2597,21 @@ pub struct ServerConfig {
     /// HTTP upstream only.
     #[serde(default)]
     pub auth: Option<ServerAuth>,
+    /// Whether its callers share one upstream, `"shared"`, the default, or
+    /// each has an instance of its own, `"per-caller"`: for a stdio server,
+    /// a process of its own, and for an HTTP server, a session of its own,
+    /// each opened by the caller's first request to it.
+    #[serde(default)]
+    pub isolation: Isolation,
+    /// For a per-caller server, the most instances it keeps open at once: a
+    /// request that would open one more is refused. Unset means 16.
+    #[serde(default)]
+    pub max_instances: Option<usize>,
+    /// For a per-caller server, how long an instance may serve no request
+    /// before it is stopped, in milliseconds. Unset means ten minutes; `0`,
+    /// never.
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 /// How many calls in a row to an HTTP upstream may fail or time out before it is
@@ -2684,6 +2716,19 @@ impl ServerConfig {
     /// server is down when its process or pipes go, and a sandbox never is.
     pub fn trip_after(&self) -> Option<u32> {
         self.is_http().then_some(HTTP_TRIP_AFTER)
+    }
+
+    /// For a per-caller server, how many instances it keeps, and for how
+    /// long: `max_instances` and `idle_ms`, or their defaults.
+    pub fn instance_limits(&self) -> InstanceLimits {
+        InstanceLimits {
+            max: self.max_instances.unwrap_or(DEFAULT_MAX_INSTANCES),
+            idle: match self.idle_ms {
+                None => Some(DEFAULT_IDLE),
+                Some(0) => None,
+                Some(ms) => Some(std::time::Duration::from_millis(ms)),
+            },
+        }
     }
 
     /// The in-flight cap for this upstream: `max_inflight`, or the default for
@@ -2849,6 +2894,19 @@ impl Config {
     ///
     /// [`check`]: Config::check
     pub fn warnings(&self) -> Vec<String> {
+        self.warned(true)
+    }
+
+    /// [`warnings`](Config::warnings), less those about the names
+    /// `tools/list` gives tools, for hook and filter mode, in which MCPdef
+    /// lists none ([`check_unlisted`](Config::check_unlisted)).
+    pub fn unlisted_warnings(&self) -> Vec<String> {
+        self.warned(false)
+    }
+
+    /// The warnings, with those about the names `tools/list` gives tools
+    /// when `listing`.
+    fn warned(&self, listing: bool) -> Vec<String> {
         let skip_verify = self
             .servers
             .iter()
@@ -2928,7 +2986,28 @@ impl Config {
                 ))
             })
         });
+        // Who a per-caller server keeps an instance for is named by a token
+        // or a client certificate: with neither taken, no caller is.
+        let unnamed = (!self.gateway.auth.enabled
+            && self.gateway.tls.client_auth.mode == ClientAuthMode::Off)
+            .then(|| {
+                self.servers
+                    .iter()
+                    .filter(|s| s.isolation == Isolation::PerCaller)
+                    .map(|s| {
+                        format!(
+                            "server '{}': isolation = \"per-caller\" keeps an instance for each \
+                             caller a token or a client certificate names, and this gateway \
+                             takes neither ([gateway.auth], [gateway.tls.client_auth]): every \
+                             request to it is refused",
+                            s.id
+                        )
+                    })
+            })
+            .into_iter()
+            .flatten();
         skip_verify
+            .chain(unnamed)
             .chain(self.exposed_in_the_clear())
             .chain(self.trusts_every_address())
             .chain(cleartext)
@@ -2941,7 +3020,12 @@ impl Config {
             .chain(in_command)
             .chain(self.resource_overlaps())
             .chain(self.prompt_overlaps())
-            .chain(self.tool_collisions())
+            .chain(
+                listing
+                    .then(|| self.tool_collisions())
+                    .into_iter()
+                    .flatten(),
+            )
             .chain(self.grants_to_no_server())
             .chain(self.cert_roles_undefined())
             .chain(self.keys_unread())
@@ -3312,7 +3396,7 @@ impl Config {
         let policy = self.to_policy();
         let mut offered: Vec<ToolCollision> = Vec::new();
         let mut at: HashMap<String, usize> = HashMap::new();
-        let mut prefixed: HashMap<&str, &str> = HashMap::new();
+        let mut prefixed: HashMap<String, &str> = HashMap::new();
         let mut lines = Vec::new();
         for s in &self.servers {
             if prefixes.is_none() && s.prefix.is_some() {
@@ -3323,8 +3407,8 @@ impl Config {
                 ));
             }
             let prefix = prefixes.as_ref().map(|_| self.tool_prefix(s));
-            if let Some(prefix) = prefix {
-                match prefixed.get(prefix) {
+            if let Some(prefix) = &prefix {
+                match prefixed.get(prefix.as_ref()) {
                     Some(earlier) if *earlier != s.id => lines.push(format!(
                         "servers '{earlier}' and '{}' share the tool prefix '{prefix}': a tool \
                          both offer is listed once, from '{earlier}', and a call to it goes there",
@@ -3332,10 +3416,11 @@ impl Config {
                     )),
                     Some(_) => {}
                     None => {
-                        prefixed.insert(prefix, &s.id);
+                        prefixed.insert(prefix.to_string(), &s.id);
                     }
                 }
             }
+            let prefix = prefix.as_deref();
             let Some(allow) = self.resolve_server(s).allow_tools else {
                 continue;
             };
@@ -3410,8 +3495,20 @@ impl Config {
     /// [`validate`]: Config::validate
     /// [`warnings`]: Config::warnings
     pub fn check(&self, strict: bool) -> Checked {
+        self.checked(strict, self.warnings())
+    }
+
+    /// [`check`](Config::check), for hook and filter mode, in which MCPdef
+    /// lists no tools: a client calls each by the name its own server gives
+    /// it. What `tools/list` would show, and how, is then no warning, nor,
+    /// checked strictly, an error: a name two servers offer, one listed too
+    /// long, a prefix two servers share or one nothing uses.
+    pub fn check_unlisted(&self, strict: bool) -> Checked {
+        self.checked(strict, self.unlisted_warnings())
+    }
+
+    fn checked(&self, strict: bool, mut warnings: Vec<String>) -> Checked {
         let mut errors = self.validate();
-        let mut warnings = self.warnings();
         if strict || self.gateway.strict {
             errors.extend(warnings.drain(..).map(|w| format!("strict: {w}")));
         }
@@ -3567,6 +3664,11 @@ impl Config {
                 errs.push("a [[server]] has an empty `id`".to_string());
             } else if !seen.insert(s.id.clone()) {
                 errs.push(format!("duplicate server id '{}'", s.id));
+            } else if s.id == mcpdef_pin::FORMAT_KEY {
+                errs.push(format!(
+                    "server id '{}' is reserved: the pin store says its format under that name",
+                    s.id
+                ));
             }
             if let Some(path) = &s.filter_path {
                 match filter_path_problem(path) {
@@ -3652,6 +3754,45 @@ impl Config {
                 if name.is_empty() || name.contains(['=', '\0']) {
                     errs.push(format!(
                         "server '{}': [server.env] {name:?} names no environment variable",
+                        s.id
+                    ));
+                }
+            }
+            let isolable = matches!(s.transport.as_str(), "stdio" | "streamable-http" | "sse");
+            if s.isolation == Isolation::PerCaller && !isolable {
+                errs.push(format!(
+                    "server '{}': isolation = \"per-caller\" is for a stdio or HTTP server, and \
+                     this one is {}",
+                    s.id, s.transport
+                ));
+            }
+            // Over HTTP, callers are kept apart in the sessions a server
+            // gives, and a 2026-07-28 server gives none.
+            if s.isolation == Isolation::PerCaller
+                && s.transport == "streamable-http"
+                && s.spec == SpecSetting::V20260728
+            {
+                errs.push(format!(
+                    "server '{}': isolation = \"per-caller\" keeps each caller of an HTTP \
+                     server apart in a session of its own, and a 2026-07-28 server gives none",
+                    s.id
+                ));
+            }
+            if s.max_instances == Some(0) {
+                errs.push(format!(
+                    "server '{}': max_instances must be at least 1 (0 would refuse every caller)",
+                    s.id
+                ));
+            }
+            if s.isolation == Isolation::Shared {
+                let limits = [
+                    ("max_instances", s.max_instances.is_some()),
+                    ("idle_ms", s.idle_ms.is_some()),
+                ];
+                for (limit, _) in limits.iter().filter(|(_, set)| *set) {
+                    errs.push(format!(
+                        "server '{}': {limit} is for a per-caller server (isolation = \
+                         \"per-caller\"), and this one is shared",
                         s.id
                     ));
                 }
@@ -3815,22 +3956,16 @@ impl Config {
                 }
             }
         }
-        // Each tool prefix, when tools are listed with one, must be a start a
-        // tool name may have: what is listed is `<prefix>__<name>`.
+        // Each `prefix`, when tools are listed with one, must be a start a
+        // tool name may have: what is listed is `<prefix>__<name>`. A
+        // server's id is made one (`tool_prefix`).
         if self.gateway.tool_namespace == ToolNamespace::Prefix {
             for s in &self.servers {
-                let prefix = self.tool_prefix(s);
-                let named = prefix
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-                if prefix.is_empty() || !named {
-                    let (whose, or) = match s.prefix {
-                        None => (", its id,", ", or set `prefix`"),
-                        Some(_) => ("", ""),
-                    };
+                let Some(prefix) = &s.prefix else { continue };
+                if prefix.is_empty() || !prefix.chars().all(in_tool_name) {
                     errs.push(format!(
-                        "server '{}': tool prefix '{prefix}'{whose} is not one a tool name may \
-                         start with: use letters, digits, '_', '-' and '.'{or}",
+                        "server '{}': tool prefix '{prefix}' is not one a tool name may start \
+                         with: use letters, digits, '_', '-' and '.'",
                         s.id
                     ));
                 }
@@ -4121,20 +4256,32 @@ impl Config {
         })
     }
 
-    /// With `tool_namespace = "prefix"`, each server's tool prefix by its id:
-    /// its `prefix`, or its id. `None` when tools are listed as served.
+    /// With `tool_namespace = "prefix"`, the default, each server's tool
+    /// prefix by its id: its `prefix`, or its id. `None` when tools are
+    /// listed as served.
     pub fn tool_prefixes(&self) -> Option<HashMap<String, String>> {
         (self.gateway.tool_namespace == ToolNamespace::Prefix).then(|| {
             self.servers
                 .iter()
-                .map(|s| (s.id.clone(), self.tool_prefix(s).to_string()))
+                .map(|s| (s.id.clone(), self.tool_prefix(s).into_owned()))
                 .collect()
         })
     }
 
-    /// `s`'s tool prefix, used with `tool_namespace = "prefix"`.
-    fn tool_prefix<'a>(&self, s: &'a ServerConfig) -> &'a str {
-        s.prefix.as_deref().unwrap_or(&s.id)
+    /// `s`'s tool prefix, used with `tool_namespace = "prefix"`: its
+    /// `prefix`, or else its id, with each character a tool name may not
+    /// hold written as `_`, so that any id a config may give starts a name
+    /// a client may call.
+    fn tool_prefix<'a>(&self, s: &'a ServerConfig) -> Cow<'a, str> {
+        match &s.prefix {
+            Some(prefix) => Cow::Borrowed(prefix),
+            None if s.id.chars().all(in_tool_name) => Cow::Borrowed(&s.id),
+            None => Cow::Owned(
+                s.id.chars()
+                    .map(|c| if in_tool_name(c) { c } else { '_' })
+                    .collect(),
+            ),
+        }
     }
 
     /// Build the allowlist policy: per-server rules (with profiles resolved) plus
@@ -4561,6 +4708,20 @@ mod tests {
             .any(|e| e.contains("duplicate server id")));
     }
 
+    /// The pin store says its format under the name `format`, so no server's
+    /// pins can be kept there.
+    #[test]
+    fn a_server_id_the_pin_store_keeps_its_format_under_is_refused() {
+        let reserved: Config = toml::from_str(
+            "[gateway]\n[[server]]\nid = \"format\"\ntransport = \"stdio\"\ncommand = [\"true\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reserved.validate(),
+            ["server id 'format' is reserved: the pin store says its format under that name"]
+        );
+    }
+
     const PROFILES: &str = r#"
         [gateway]
         profile = "readonly"
@@ -4663,7 +4824,7 @@ mod tests {
             parse("input_capabilities = [\"elicitation\", \"roots\"]\ninput_timeout_ms = 1500");
         assert_eq!(
             set.gateway.input_capabilities(),
-            serde_json::json!({ "elicitation": {}, "roots": {} })
+            serde_json::json!({ "elicitation": {}, "roots": { "listChanged": true } })
         );
         assert_eq!(
             set.gateway.input_timeout(),
@@ -7572,6 +7733,114 @@ mod tests {
         assert_eq!(
             both.referenced_files(),
             ["/tls.crt", "/tls.key", "/admin.crt", "/admin.key"]
+        );
+    }
+
+    /// A server's callers share it unless it says otherwise; a per-caller
+    /// one is a stdio or HTTP server, and one no caller can be named for is
+    /// warned about: every request to it would be refused.
+    #[test]
+    fn a_per_caller_server_is_stdio_or_http_and_its_callers_are_named() {
+        let stdio = "transport = \"stdio\"\ncommand = [\"srv\"]";
+        assert_eq!(
+            with_server("", stdio).servers[0].isolation,
+            Isolation::Shared
+        );
+        let isolated = format!("{stdio}\nisolation = \"per-caller\"");
+        let cfg = with_server("", &isolated);
+        assert_eq!(cfg.servers[0].isolation, Isolation::PerCaller);
+        assert_eq!(cfg.validate(), Vec::<String>::new());
+        let unnamed = "server 'x': isolation = \"per-caller\" keeps an instance for each caller a \
+                       token or a client certificate names, and this gateway takes neither \
+                       ([gateway.auth], [gateway.tls.client_auth]): every request to it is \
+                       refused";
+        assert!(
+            cfg.warnings().iter().any(|w| w == unnamed),
+            "{:?}",
+            cfg.warnings()
+        );
+        let named = with_server(
+            "[gateway.auth]\nenabled = true\nmethods = [\"key\"]",
+            &isolated,
+        );
+        assert!(
+            !named.warnings().iter().any(|w| w.contains("per-caller")),
+            "{:?}",
+            named.warnings()
+        );
+        assert!(!with_server("", stdio)
+            .warnings()
+            .iter()
+            .any(|w| w.contains("per-caller")));
+
+        for http in [
+            "transport = \"streamable-http\"\nurl = \"https://mcp.test/mcp\"",
+            "transport = \"sse\"\nurl = \"https://mcp.test/sse\"",
+        ] {
+            let isolated = format!("{http}\nisolation = \"per-caller\"");
+            assert_eq!(with_server("", &isolated).validate(), Vec::<String>::new());
+        }
+        let modern = "transport = \"streamable-http\"\nurl = \"https://mcp.test/mcp\"\n\
+                      spec = \"2026-07-28\"\nisolation = \"per-caller\"";
+        assert_eq!(
+            with_server("", modern).validate(),
+            [
+                "server 'x': isolation = \"per-caller\" keeps each caller of an HTTP server apart \
+                 in a session of its own, and a 2026-07-28 server gives none"
+            ]
+        );
+        let wasm = "transport = \"wasm\"\nwasm = \"m.wasm\"\nisolation = \"per-caller\"";
+        assert!(with_server("", wasm).validate().contains(
+            &"server 'x': isolation = \"per-caller\" is for a stdio or HTTP server, and this one \
+              is wasm"
+                .to_string()
+        ));
+        assert!(Config::parse(&format!(
+            "[gateway]\n\n[[server]]\nid = \"x\"\n{stdio}\nisolation = \"each\"\n"
+        ))
+        .is_err());
+    }
+
+    /// A per-caller server keeps 16 instances at most, and stops one idle
+    /// for ten minutes, unless it says otherwise; `idle_ms = 0` stops none
+    /// for being idle. Its limits are refused at 0 instances, and on a shared
+    /// server, which has no instances.
+    #[test]
+    fn a_per_caller_server_has_limits_of_its_own() {
+        let stdio = "transport = \"stdio\"\ncommand = [\"srv\"]";
+        let isolated = format!("{stdio}\nisolation = \"per-caller\"");
+        let limits = |extra: &str| {
+            with_server("", &format!("{isolated}\n{extra}")).servers[0].instance_limits()
+        };
+        assert_eq!(
+            limits(""),
+            InstanceLimits {
+                max: 16,
+                idle: Some(std::time::Duration::from_secs(600)),
+            }
+        );
+        assert_eq!(
+            limits("max_instances = 3\nidle_ms = 1500"),
+            InstanceLimits {
+                max: 3,
+                idle: Some(std::time::Duration::from_millis(1500)),
+            }
+        );
+        assert_eq!(limits("idle_ms = 0").idle, None);
+        let limited = with_server("", &format!("{isolated}\nmax_instances = 3\nidle_ms = 0"));
+        assert_eq!(limited.validate(), Vec::<String>::new());
+        assert_eq!(
+            with_server("", &format!("{isolated}\nmax_instances = 0")).validate(),
+            ["server 'x': max_instances must be at least 1 (0 would refuse every caller)"]
+        );
+        assert_eq!(
+            with_server("", &format!("{stdio}\nmax_instances = 4\nidle_ms = 10")).validate(),
+            [
+                "server 'x': max_instances is for a per-caller server (isolation = \
+                 \"per-caller\"), and this one is shared",
+                "server 'x': idle_ms is for a per-caller server (isolation = \"per-caller\"), \
+                 and this one is shared",
+            ]
         );
     }
 

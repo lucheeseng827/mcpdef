@@ -6,6 +6,7 @@ use axum::http::HeaderMap;
 use mcpdef_auth::Principal;
 use mcpdef_policy::Rbac;
 use mcpdef_transport::Along;
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::watch;
@@ -154,6 +155,7 @@ pub fn key_digest(token: &str) -> [u8; 32] {
 /// The subject is the token's when the request carried one, and the
 /// certificate's otherwise. A certificate behind a token is recorded as the
 /// `actor`: the workload the token's subject called through.
+#[derive(Clone)]
 pub(crate) struct Who<'c> {
     /// The records' `agent`: the token's subject (`sub:…`), or the client
     /// key's name (`key:…`), else the certificate's identity (`cert:…`), else
@@ -173,10 +175,24 @@ pub(crate) struct Who<'c> {
     pub(crate) along: Option<&'c Along>,
     /// What says the caller gave up on its call ([`Caller::cancel`]).
     pub(crate) cancel: Option<&'c Cancellation>,
+    /// The records' `instance`: for a request to a per-caller server, the
+    /// caller's instance that served it ([`Who::served_by`]).
+    pub(crate) instance: Option<String>,
     subject: Subject<'c>,
 }
 
+/// Who a per-caller server keeps an instance for ([`Who::caller_key`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CallerKey {
+    /// A token's subject, at the issuer that minted it: a client key's name,
+    /// at the gateway, among them.
+    Token { issuer: String, subject: String },
+    /// A client certificate's identity, with no token.
+    Certificate(String),
+}
+
 /// Whose grants the RBAC gate judges.
+#[derive(Clone)]
 enum Subject<'c> {
     /// No credential named the caller: the gate lets it by.
     None,
@@ -210,6 +226,7 @@ impl<'c> Who<'c> {
             param_headers: &caller.param_headers,
             along: caller.along.as_ref(),
             cancel: caller.cancel.as_ref(),
+            instance: None,
             subject,
         }
     }
@@ -225,7 +242,36 @@ impl<'c> Who<'c> {
             param_headers: &NO_PARAM_HEADERS,
             along: None,
             cancel: None,
+            instance: None,
             subject: Subject::None,
+        }
+    }
+
+    /// This caller, its requests served by `instance`, a per-caller server's
+    /// instance of its own, or by no instance: what its records name. This
+    /// one as it is, unless that changes it, so that a request to a shared
+    /// server copies nothing.
+    pub(crate) fn served_by(&self, instance: Option<String>) -> Cow<'_, Self> {
+        match (instance, &self.instance) {
+            (None, None) => Cow::Borrowed(self),
+            (instance, _) => Cow::Owned(Who {
+                instance,
+                ..self.clone()
+            }),
+        }
+    }
+
+    /// Who a per-caller server keeps an instance for: the token's subject, at
+    /// the issuer that minted it, else the client certificate's identity.
+    /// `None` when no credential names the caller.
+    pub(crate) fn caller_key(&self) -> Option<CallerKey> {
+        match self.subject {
+            Subject::None => None,
+            Subject::Token(p) => Some(CallerKey::Token {
+                issuer: p.issuer.clone(),
+                subject: p.subject.clone(),
+            }),
+            Subject::Certificate(id) => Some(CallerKey::Certificate(id.to_string())),
         }
     }
 
@@ -302,5 +348,71 @@ mod tests {
         assert_eq!(nobody.agent, "agent:claude");
         assert_eq!((&nobody.actor, &nobody.peer), (&None, &None));
         assert_eq!(nobody.grants(&rbac), None);
+    }
+
+    /// Who a per-caller server keeps an instance for: the token's subject at
+    /// its issuer, before a certificate behind it; a client key's name at the
+    /// gateway; a certificate's identity alone; and no one, for a caller no
+    /// credential names.
+    #[test]
+    fn a_caller_is_its_tokens_subject_at_its_issuer_else_its_certificate() {
+        let token = |issuer: &str, subject: &str| CallerKey::Token {
+            issuer: issuer.into(),
+            subject: subject.into(),
+        };
+        let both = Caller {
+            principal: Some(alice()),
+            certificate: Some("spiffe://acme/ci/bot".into()),
+            ..Caller::default()
+        };
+        assert_eq!(
+            Who::of(&both, || unreachable!()).caller_key(),
+            Some(token("https://idp.test", "alice"))
+        );
+        // Another issuer's `alice` is another caller.
+        let other = Caller {
+            principal: Some(Principal {
+                issuer: "https://other.test".into(),
+                ..alice()
+            }),
+            ..Caller::default()
+        };
+        assert_ne!(
+            Who::of(&other, || unreachable!()).caller_key(),
+            Who::of(&both, || unreachable!()).caller_key()
+        );
+        let keyed = Caller {
+            principal: issued(
+                &[IssuedKey {
+                    name: "ci-bot".into(),
+                    digest: key_digest("k"),
+                    roles: vec![],
+                }],
+                "k",
+            ),
+            ..Caller::default()
+        };
+        assert_eq!(
+            Who::of(&keyed, || unreachable!()).caller_key(),
+            Some(token(GATEWAY_ISSUER, "ci-bot"))
+        );
+        let certified = Caller {
+            certificate: Some("spiffe://acme/ci/bot".into()),
+            ..Caller::default()
+        };
+        assert_eq!(
+            Who::of(&certified, || unreachable!()).caller_key(),
+            Some(CallerKey::Certificate("spiffe://acme/ci/bot".into()))
+        );
+        assert_eq!(
+            Who::of(&Caller::default(), || "agent:claude".into()).caller_key(),
+            None
+        );
+        assert_eq!(Who::named("agent:x").caller_key(), None);
+        let named = Who::named("agent:x");
+        let served = named.served_by(Some("7".into()));
+        assert_eq!(served.instance.as_deref(), Some("7"));
+        assert!(matches!(named.served_by(None), Cow::Borrowed(_)));
+        assert_eq!(served.served_by(None).instance, None);
     }
 }

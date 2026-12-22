@@ -450,6 +450,7 @@ mod tests {
             auth_failures: 0,
             tool_collisions: Vec::new(),
             offers: None,
+            instances: None,
         }
     }
 

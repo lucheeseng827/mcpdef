@@ -172,6 +172,24 @@ fn up_with_no_config_writes_one_from_what_the_clients_run() {
     let written = std::fs::read_to_string(cwd.path().join("mcpdef.toml")).unwrap();
     let cfg = Config::parse(&written).unwrap();
     assert_eq!(cfg.servers[0].id, "mock");
+    // It says how its tools are named, and a gateway on it lists each so.
+    assert!(
+        written.contains(
+            "\ntool_namespace = \"prefix\"  # each tool is listed as <server>__<tool>; \"off\" \
+             lists it as its server names it\n"
+        ),
+        "{written}"
+    );
+    let listed = mcpdef(home.path(), cwd.path())
+        .args(["tools", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        text(&listed.stdout).contains("\nmock         mock__echo\n"),
+        "{}{}",
+        text(&listed.stdout),
+        text(&listed.stderr)
+    );
 
     // The next `up` runs the file it wrote, and reads no client's again.
     let again = up_within(home.path(), cwd.path(), Duration::from_secs(30));

@@ -83,11 +83,12 @@ tools = ["echo"]
 `;
 }
 
+// `alpha`'s `echo`, by the name the gateway lists it by: `<server>__<tool>`.
 async function call(text) {
   await fetch(MCP, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: { text } } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "alpha__echo", arguments: { text } } }),
   });
 }
 

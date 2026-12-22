@@ -522,6 +522,33 @@ async fn a_call_abandoned_before_its_turn_is_never_sent() {
     assert_eq!(up.inflight(), 0);
 }
 
+/// A notification goes up in turn with the calls. With sixteen on their way,
+/// one more is not sent: each says only that something changed, which those
+/// on their way say already.
+#[tokio::test]
+async fn a_notification_past_those_on_their_way_is_not_sent() {
+    let (up, mut far, gate) = scripted(16, 0);
+    let changed = |n: usize| {
+        Message::notification("notifications/roots/list_changed", Some(json!({ "n": n })))
+    };
+    for n in 0..17 {
+        up.notify(changed(n));
+    }
+    let call = spawn_call(&up, req(1, "after"), None);
+    gate.add_permits(100);
+    for n in 0..16 {
+        let sent = next(&mut far).await;
+        assert_eq!(sent, changed(n));
+    }
+    let sent = next(&mut far).await;
+    assert_eq!(sent.params.as_ref().unwrap()["tag"], "after", "{sent:?}");
+    far.send(echo(&sent)).await.unwrap();
+    assert_eq!(tag(&call.await.unwrap().unwrap()), "after");
+    // Sent, they are on their way no more.
+    up.notify(changed(17));
+    assert_eq!(next(&mut far).await, changed(17));
+}
+
 #[tokio::test]
 async fn a_failed_send_fails_only_that_call() {
     let (up, mut far, _gate) = scripted(16, 100);

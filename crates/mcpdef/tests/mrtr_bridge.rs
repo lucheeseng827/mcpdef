@@ -60,7 +60,7 @@ impl Setup {
         std::fs::write(
             &path,
             format!(
-                "[gateway]\naudit = {audit:?}\n{gateway}\n\n[[server]]\nid = \"old\"\n\
+                "[gateway]\naudit = {audit:?}\ntool_namespace = \"off\"\n{gateway}\n\n[[server]]\nid = \"old\"\n\
                  transport = \"stdio\"\ncommand = [{MOCK:?}, \"--asks\"]\n"
             ),
         )

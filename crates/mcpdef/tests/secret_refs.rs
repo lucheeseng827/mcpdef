@@ -58,7 +58,7 @@ async fn a_client_key_from_the_environment_is_presented_and_kept_from_stdio_upst
     let gw = build_gateway(&config).await.unwrap();
 
     // The key went to the upstream that asked for it.
-    assert_eq!(call(&gw, "echo", json!({})).await, "echo:{}");
+    assert_eq!(call(&gw, "mtls__echo", json!({})).await, "echo:{}");
     let presented = upstream.client_certificates();
     assert!(!presented.is_empty());
     assert!(presented.iter().all(|c| c == leaf.cert_der()));
@@ -69,7 +69,7 @@ async fn a_client_key_from_the_environment_is_presented_and_kept_from_stdio_upst
     );
 
     // And not to the stdio upstream, which inherits the rest.
-    let seen = |name: &str| call(&gw, "local_env", json!({ "name": name }));
+    let seen = |name: &str| call(&gw, "local__local_env", json!({ "name": name }));
     assert_eq!(seen("MCPDEF_TEST_GATEWAY_KEY").await, "(unset)");
     assert_eq!(seen("MCPDEF_TEST_UNRELATED").await, "inherited");
     assert_eq!(seen("INJECTED").await, "set");
@@ -111,7 +111,7 @@ async fn a_client_key_a_command_writes_leaves_the_runtime_free() {
     ticker.abort();
     let ticks = ticks.load(Ordering::Relaxed);
     assert!(ticks >= 20, "{ticks} ticks while the gateway started");
-    assert_eq!(call(&gw, "echo", json!({})).await, "echo:{}");
+    assert_eq!(call(&gw, "mtls__echo", json!({})).await, "echo:{}");
     assert!(upstream
         .client_certificates()
         .iter()

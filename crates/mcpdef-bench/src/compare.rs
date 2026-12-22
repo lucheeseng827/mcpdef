@@ -65,6 +65,10 @@ pub fn metrics(r: &Report) -> BTreeMap<String, f64> {
         ("allowed", &r.scenarios.allowed),
         ("allowed_bearer", &r.scenarios.allowed_bearer),
         ("allowed_bearer_fsync", &r.scenarios.allowed_bearer_fsync),
+        (
+            "allowed_bearer_per_caller",
+            &r.scenarios.allowed_bearer_per_caller,
+        ),
     ] {
         for a in rows {
             m.insert(
@@ -288,6 +292,10 @@ fn ratio_parts(r: &Report) -> Vec<(String, (u64, u64))> {
         ("allowed", &r.scenarios.allowed),
         ("allowed_bearer", &r.scenarios.allowed_bearer),
         ("allowed_bearer_fsync", &r.scenarios.allowed_bearer_fsync),
+        (
+            "allowed_bearer_per_caller",
+            &r.scenarios.allowed_bearer_per_caller,
+        ),
     ] {
         for a in rows {
             out.push((
@@ -557,6 +565,8 @@ mod tests {
                 )],
                 allowed_bearer: vec![],
                 allowed_bearer_fsync: vec![],
+                allowed_bearer_per_caller: vec![],
+                per_caller_first_call: None,
                 denied: vec![],
                 wasm_instantiate: None,
                 slow_neighbour: vec![SlowNeighbour {
@@ -902,10 +912,12 @@ mod tests {
             .is_none());
     }
 
-    /// The committed long runs: 0.5.0's from the day it was released, and
-    /// 0.6.0's with 0.5.0's beside them from one session. Every one is a long
-    /// run of the call the bar's first row is about, and each set's runs are
-    /// alike, so that `compare` pools them a side.
+    /// The committed long runs: 0.5.0's from the day it was released,
+    /// 0.6.0's with 0.5.0's beside them from one session, and 0.7.0's code
+    /// with 0.6.0 beside it from another, and 0.7.0's code's per-caller runs
+    /// from a third. Every one is a long run of the call the bar's first row
+    /// is about, and each set's runs are alike, so that
+    /// `compare` pools them a side.
     #[test]
     fn the_long_baselines_are_long_runs_alike() {
         let load = |text: &str| -> Report { serde_json::from_str(text).unwrap() };
@@ -952,6 +964,60 @@ mod tests {
                     "../baselines/0.5.0-beside-0.6.0-long-static-musl-3.json"
                 )),
             ],
+            [
+                load(include_str!("../baselines/0.7.0-long-glibc-1.json")),
+                load(include_str!("../baselines/0.7.0-long-glibc-2.json")),
+                load(include_str!("../baselines/0.7.0-long-glibc-3.json")),
+            ],
+            [
+                load(include_str!("../baselines/0.7.0-long-static-musl-1.json")),
+                load(include_str!("../baselines/0.7.0-long-static-musl-2.json")),
+                load(include_str!("../baselines/0.7.0-long-static-musl-3.json")),
+            ],
+            [
+                load(include_str!(
+                    "../baselines/0.6.0-beside-0.7.0-long-glibc-1.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.6.0-beside-0.7.0-long-glibc-2.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.6.0-beside-0.7.0-long-glibc-3.json"
+                )),
+            ],
+            [
+                load(include_str!(
+                    "../baselines/0.6.0-beside-0.7.0-long-static-musl-1.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.6.0-beside-0.7.0-long-static-musl-2.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.6.0-beside-0.7.0-long-static-musl-3.json"
+                )),
+            ],
+            [
+                load(include_str!(
+                    "../baselines/0.7.0-per-caller-long-glibc-1.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.7.0-per-caller-long-glibc-2.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.7.0-per-caller-long-glibc-3.json"
+                )),
+            ],
+            [
+                load(include_str!(
+                    "../baselines/0.7.0-per-caller-long-static-musl-1.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.7.0-per-caller-long-static-musl-2.json"
+                )),
+                load(include_str!(
+                    "../baselines/0.7.0-per-caller-long-static-musl-3.json"
+                )),
+            ],
         ];
         for run in sets.iter().flatten() {
             assert_eq!(run.params, Params::defaults(Size::Long));
@@ -961,9 +1027,30 @@ mod tests {
             assert_eq!((row.concurrency, row.gateway.n), (1, 30_000));
             assert_eq!(row.direct.errors + row.gateway.errors, 0);
         }
+        // The per-caller runs also made each per-caller call, and each new
+        // caller's first call, as they were asked to.
+        for run in sets[10..].iter().flatten() {
+            let [row] = run.scenarios.allowed_bearer_per_caller.as_slice() else {
+                panic!("one allowed-bearer-per-caller row");
+            };
+            assert_eq!((row.concurrency, row.gateway.n), (1, 30_000));
+            assert_eq!(row.direct.errors + row.gateway.errors, 0);
+            let first = run.scenarios.per_caller_first_call.as_ref().unwrap();
+            assert_eq!((first.callers, first.first_call.n), (32, 32));
+            assert_eq!(first.first_call.errors, 0);
+        }
         // Each build's runs pool against the other's, and a version's against
         // the one measured beside it, as PERFORMANCE.md sets them side by side.
-        for (baseline, current) in [(0, 1), (2, 3), (4, 2), (5, 3)] {
+        for (baseline, current) in [
+            (0, 1),
+            (2, 3),
+            (4, 2),
+            (5, 3),
+            (6, 7),
+            (8, 6),
+            (9, 7),
+            (10, 11),
+        ] {
             let o = compare_best(&sets[baseline], &sets[current], &[]);
             assert!(o.judged(), "{:?}", o.not_judged);
             assert_eq!(o.runs, (3, 3));

@@ -51,7 +51,7 @@ async fn call(gw: &Gateway, tool: &str, arguments: serde_json::Value) -> String 
 
 /// What server `id` sees of its variable `name`, or `(unset)`.
 async fn seen(gw: &Gateway, id: &str, name: &str) -> String {
-    call(gw, &format!("{id}_env"), json!({ "name": name })).await
+    call(gw, &format!("{id}__{id}_env"), json!({ "name": name })).await
 }
 
 fn health(gw: &Gateway, id: &str) -> HealthState {
@@ -121,7 +121,7 @@ async fn a_restart_reads_a_rotated_file_again() {
     assert_eq!(seen(&gw, "a", "TOKEN").await, "v1");
 
     std::fs::write(&token, "v2").unwrap();
-    let pid = call(&gw, "a_pid", json!({})).await;
+    let pid = call(&gw, "a__a_pid", json!({})).await;
     let killed = std::process::Command::new("kill")
         .args(["-9", &pid])
         .status()
@@ -137,7 +137,7 @@ async fn a_restart_reads_a_rotated_file_again() {
             == HealthState::Up)
         .await
     );
-    assert_ne!(call(&gw, "a_pid", json!({})).await, pid);
+    assert_ne!(call(&gw, "a__a_pid", json!({})).await, pid);
     assert_eq!(seen(&gw, "a", "TOKEN").await, "v2");
 }
 

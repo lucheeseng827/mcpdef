@@ -132,12 +132,15 @@ fn denied(out: &Output) -> Option<String> {
     Some(reason.to_string())
 }
 
+/// What the ledger recorded: its records after the first, which says its
+/// format.
 fn records(cfg: &Path) -> Vec<Value> {
     let ledger = cfg.parent().unwrap().join("mcpdef-audit/audit.log");
     std::fs::read_to_string(ledger)
         .unwrap_or_default()
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["kind"] != mcpdef_audit::LEDGER_KIND)
         .collect()
 }
 
@@ -231,6 +234,84 @@ fn each_mcp_tool_call_is_judged_by_the_config_and_recorded() {
         .unwrap();
     assert!(exported.status.success(), "{exported:?}");
     assert_eq!(String::from_utf8_lossy(&exported.stdout).lines().count(), 4);
+}
+
+/// The client names each tool `mcp__<server>__<tool>`, its own name for it,
+/// whatever a gateway would list it as: the hook judges it alike under each
+/// `[gateway] tool_namespace`, and records the server's own name. Under
+/// `strict`, what a gateway would list is no reason to refuse it: a name two
+/// servers give, without prefixes, or one listed too long, with them.
+#[test]
+fn the_clients_names_are_judged_alike_under_each_tool_namespace() {
+    let long = "a".repeat(60);
+    for namespace in [
+        "",
+        "tool_namespace = \"prefix\"\n",
+        "tool_namespace = \"off\"\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let cfg = cfg.join("mcpdef.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[gateway]\naudit = \"./mcpdef-audit/audit.log\"\nstrict = true\n{namespace}\n\
+                 [[server]]\nid = \"my server\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}]\n\
+                 tools = [\"echo\", {long:?}]\n\n\
+                 [[server]]\nid = \"other\"\ntransport = \"stdio\"\ncommand = [{MOCK:?}]\n\
+                 tools = [\"echo\"]\n"
+            ),
+        )
+        .unwrap();
+        let config = mcpdef::Config::load(&cfg).unwrap();
+        assert!(
+            !config.check(false).errors.is_empty(),
+            "{namespace}: a gateway would not start with it"
+        );
+        // Installed on it as on any other.
+        let installed = Command::new(BIN)
+            .args(["hook", "install", "--config"])
+            .arg(&cfg)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(installed.status.success(), "{namespace}: {installed:?}");
+
+        let named = format!("mcp__my_server__{long}");
+        for tool in ["mcp__my_server__echo", "mcp__other__echo", named.as_str()] {
+            let out = hook(dir.path(), &cfg, &event(tool, json!({})));
+            assert_eq!(denied(&out), None, "{namespace}: {tool}");
+        }
+        // The name a gateway lists `other`'s tool by is no tool of `other`'s.
+        let out = hook(
+            dir.path(),
+            &cfg,
+            &event("mcp__other__other__echo", json!({})),
+        );
+        let reason = denied(&out).unwrap();
+        assert!(reason.contains("not-on-allowlist"), "{namespace}: {reason}");
+        let seen: Vec<(String, String, String)> = records(&cfg)
+            .iter()
+            .map(|r| {
+                let field = |name: &str| r[name].as_str().unwrap().to_string();
+                (field("server"), field("tool"), field("decision"))
+            })
+            .collect();
+        let seen_as = |server: &str, tool: &str, decision: &str| {
+            (server.to_string(), tool.to_string(), decision.to_string())
+        };
+        assert_eq!(
+            seen,
+            [
+                seen_as("my server", "echo", "allow"),
+                seen_as("other", "echo", "allow"),
+                seen_as("my server", &long, "allow"),
+                seen_as("other", "other__echo", "deny"),
+            ],
+            "{namespace}"
+        );
+    }
 }
 
 /// Codex asks in the shape Claude Code does and reads the same refusal, so
@@ -382,10 +463,19 @@ fn hooks_at_once_and_a_gateway_keep_one_chain() {
         .filter(|r| r.get("hook").is_none() && r["method"] == "tools/call")
         .count();
     assert_eq!((hooked, gated), (12, 12));
-    for (i, r) in records.iter().enumerate() {
-        assert_eq!(r["seq"], i, "no seq taken twice or skipped");
-    }
+    // The record that says the ledger's format, written once, by whichever
+    // wrote first; and no seq taken twice or skipped after it.
     let ledger = cfg.parent().unwrap().join("mcpdef-audit/audit.log");
+    let formats: Vec<u64> = mcpdef_audit::read_all(&ledger)
+        .unwrap()
+        .iter()
+        .filter(|r| r.kind.as_deref() == Some(mcpdef_audit::LEDGER_KIND))
+        .map(|r| r.seq)
+        .collect();
+    assert_eq!(formats, [0]);
+    for (i, r) in records.iter().enumerate() {
+        assert_eq!(r["seq"], i + 1, "no seq taken twice or skipped");
+    }
     let verified = Command::new(BIN)
         .args(["audit", "verify", "--path"])
         .arg(&ledger)

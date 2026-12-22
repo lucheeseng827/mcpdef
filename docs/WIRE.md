@@ -185,7 +185,7 @@ subscription, and each message on the stream names it:
   replaced is not passed on, and its word of prompts or resources goes on at
   once, even while MCPdef lists its tools again.
 - A reload keeps every stream open. A stream whose caller came with a client
-  key the reload no longer issues is ended.
+  key the reload no longer issues, or takes a role from, is ended.
 - Over HTTP, a comment goes out after every 15 s of quiet, so that a proxy does
   not take the stream for dead. A client whose `Accept` cannot take
   `text/event-stream` is refused, `406` and `-32600`. A stream holds no place
@@ -211,7 +211,7 @@ subscription, and each message on the stream names it:
 - At most `[gateway] max_subscriptions` streams are open at once, every
   client's together: 256 unless it says otherwise. Past that, a listen is
   refused with `-32000`, by the cap in force as it comes. So is one whose
-  client key a reload took away as it came. Each stream open is recorded as a
+  client key a reload took away, or took a role from, as it came. Each stream open is recorded as a
   `subscriptions/listen` request under the server `(gateway)`, and so is each
   refusal, the `406` included.
 - A 2025-11-25 client's `subscriptions/listen` is refused, `-32601`, as
@@ -266,6 +266,15 @@ It hears it while an upstream opens too, including in the answer to the
 opening's `tools/list`, whether the word comes before the tools or after them.
 What it then does is in
 [OPERATIONS.md § When an upstream's tools change](./OPERATIONS.md#when-an-upstreams-tools-change).
+
+**Upstream, MCPdef ends the session of a per-caller server's instance**
+(`isolation = "per-caller"`) once it lets the instance go, and the requests the
+instance carried are done: a `DELETE` to the endpoint under its
+`Mcp-Session-Id`, with the revision its `initialize` settled and the server's
+credentials, as a client that no longer needs a session sends. It waits 5 s for
+the answer, whatever it is. An instance that went down is sent none, and one
+over the 2024-11-05 bridge has no session to end: its stream is dropped. The
+session of the connection MCPdef keeps to a server is not ended.
 
 **Upstream, each server says what it speaks.** `[[server]] spec` takes
 `"2025-11-25"` (the default) or `"2026-07-28"`:
@@ -406,6 +415,14 @@ opening request:
 | 2024-11-05 HTTP+SSE | `404`, no MCP body at all | the bridge | legacy |
 | down or unauthorized | `503`, `401` | — | neither; the status is reported |
 
+**A bridge's messages go to its stream's own origin.** The 2024-11-05 bridge's
+stream names, in its `endpoint` event, the URL each message is posted to.
+MCPdef posts to it only when it is of the stream's own scheme, host and port: a
+stream that names another, plain HTTP from an HTTPS stream among them, is
+refused before anything is posted there, and the upstream does not open. A
+stream cannot have a message sent to a host of its choosing, nor the
+credentials `[server.auth]` gives the upstream.
+
 The probe carries its own five-second bound rather than relying on
 `upstream_timeout`, which defaults to waiting forever. The two answer different
 questions: "how long until I give up determining the wire" is not "how long may a
@@ -483,10 +500,10 @@ said what it can answer.
 
 - **What the server is told.** MCPdef's `initialize` says the server may ask
   for what `[gateway] input_capabilities` names, from `elicitation`, `sampling`
-  and `roots`, each as `{}`: an elicitation is a form, a sampling uses no
-  tools, and the roots are not said to change. It names nothing by default. A
-  server that checks what its client declared then asks for nothing else, and
-  one that does not is refused all the same.
+  and `roots`: `elicitation` and `sampling` as `{}`, since an elicitation is a
+  form and a sampling uses no tools, and `roots` as `{"listChanged": true}`.
+  It names nothing by default. A server that checks what its client declared
+  then asks for nothing else, and one that does not is refused all the same.
 - **Relayed.** MCPdef sends the request to the client under an id of its own,
   `mcpdef-input-<n>`, when all of these hold:
   - `input_capabilities` names what it asks for;
@@ -539,8 +556,17 @@ said what it can answer.
   opens is told the new `input_capabilities`; one already open keeps what it
   was told as it opened.
 - **The client's answer is not scanned.** It is the client's own, as a call's
-  arguments are, and goes up as it came. A client's
-  `notifications/roots/list_changed` is not passed on.
+  arguments are, and goes up as it came.
+- **The roots changing.** Each 2025-11-25 server told at `initialize` that
+  the roots change is sent `notifications/roots/list_changed` when the client
+  sends it, while `input_capabilities` names `roots` and the client served
+  declared it can answer for them. It is sent one as well once it can ask
+  for them, since a server that asked before then was refused: when the
+  client says it is initialized, and when a reload starts naming `roots`. A
+  server open before a reload named `roots` was told nothing of them, and is
+  sent nothing. A 2026-07-28 server is sent nothing either: it asks in the
+  call that needs them. Over HTTP no client is served this way, and no server
+  is told.
 - **A `ping`** is answered `{}` at once, on stdio, on a 2024-11-05 SSE
   bridge's stream, and in the middle of a Streamable HTTP answer, which
   MCPdef reads as it comes for that reason: the server goes on only once it
@@ -684,7 +710,7 @@ reads a disconnect as no cancellation, and the listener keeps no session that
 could tie a later `notifications/cancelled` to the call. Its call runs to its
 end and is recorded as it ends.
 
-Left out of 0.6.0 by decision, and worth knowing before you point a strict client at it:
+Left out by decision, in 0.6.0 and 0.7.0 alike, and worth knowing before you point a strict client at it:
 
 | Not relayed | Why, and what happens instead |
 |---|---|
@@ -758,9 +784,9 @@ through and the upstream runs the body. `mcpdef-core::wire` makes that shape har
 to write — the trusted facts come back from `validate_headers`, built from the
 body, and there is no other way to get them.
 
-With `[gateway] tool_namespace = "prefix"` the name a client calls is the
-prefixed one, `gh__create_issue`, so that is what its `Mcp-Name` carries and is
-checked against. MCPdef sends the upstream the name the upstream knows,
+With `[gateway] tool_namespace = "prefix"`, the default, the name a client
+calls is the prefixed one, `gh__create_issue`, so that is what its `Mcp-Name`
+carries and is checked against. MCPdef sends the upstream the name the upstream knows,
 `create_issue`, in the body and in the `Mcp-Name` it derives from it.
 
 ## Era detection

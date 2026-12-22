@@ -24,7 +24,7 @@ a security team can verify the binary end-to-end without trusting the publisher
    - **publishes** the GitHub release with every artifact + an aggregated `SHA256SUMS`;
    - **publishes** the OSS engine crates to crates.io in dependency order
      (`mcpdef-core` → `mcpdef-secrets` → `mcpdef-pin`/`mcpdef-ratelimit`/`mcpdef-audit`/`mcpdef-inspect`/`mcpdef-policy`/`mcpdef-auth`/`mcpdef-transport`
-     → `mcpdef-sandbox` → `mcpdef-console` → `mcpdef`), idempotently; the paid `ee/` plane is a separate workspace and is **never** published;
+     → `mcpdef-sandbox`/`mcpdef-conform` → `mcpdef-console` → `mcpdef`), idempotently; the paid `ee/` plane is a separate workspace and is **never** published;
    - **bumps** `Formula/mcpdef.rb` and commits it to `main` (this repo is its own tap);
    - **pushes** a multi-arch (`linux/amd64`+`linux/arm64`) distroless image to
      `docker.io/mancube/mcpdef:{vX.Y.Z,latest}`, cosign-signed + SLSA-attested.
